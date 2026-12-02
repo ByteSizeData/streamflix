@@ -327,8 +327,9 @@ class PlayerActivity : AppCompatActivity() {
 
         val exo = ExoPlayer.Builder(this, renderers)
             // (files on the TV too: the Thai subtitles it keeps. Everything from the network still goes through OkHttp)
-            // (a subtitle line the player can't read is skipped, not the end of the video: SafeSubtitles)
-            .setMediaSourceFactory(DefaultMediaSourceFactory(DefaultDataSource.Factory(this, dataSource)).setSubtitleParserFactory(SafeSubtitles()))
+            // (a subtitle line the player can't read is skipped, not the end of the video: SafeSubtitles;
+            // an MKV whose subtitles are kept compressed plays too: MkvExtractors)
+            .setMediaSourceFactory(DefaultMediaSourceFactory(DefaultDataSource.Factory(this, dataSource), MkvExtractors()).setSubtitleParserFactory(SafeSubtitles()))
             .setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(), true)
             .setHandleAudioBecomingNoisy(true)
             .setSeekBackIncrementMs(SEEK_STEP_MS)
