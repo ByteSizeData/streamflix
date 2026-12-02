@@ -47,6 +47,8 @@ enum Route: Hashable {
     case library
     /** Discover anime: one site's list */
     case anime(source: String, list: String)
+    /** Simkl: its lists and genres and the viewer's own lists, opened on a tab and its choices */
+    case simkl(SimklQuery)
 }
 
 struct RootView: View {
@@ -161,6 +163,8 @@ struct Stack<Content: View>: View {
                             LibraryView()
                         case .anime(let source, let list):
                             AnimeView(source: source, list: list)
+                        case .simkl(let query):
+                            SimklView(query: query)
                         }
                     }
                 }

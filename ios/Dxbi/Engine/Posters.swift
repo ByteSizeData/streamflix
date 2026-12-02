@@ -60,6 +60,7 @@ struct ScoreChip: View {
         case "MAL": (Color(red: 0.18, green: 0.32, blue: 0.64), .white)
         case "AniList": (Color(red: 0.01, green: 0.66, blue: 1.0), .white)
         case "Kitsu": (Color(red: 0.97, green: 0.32, blue: 0.22), .white)
+        case "Simkl": (Color(white: 0.93), .black)
         default: (Color(red: 0.24, green: 0.71, blue: 0.95), .white)
         }
     }

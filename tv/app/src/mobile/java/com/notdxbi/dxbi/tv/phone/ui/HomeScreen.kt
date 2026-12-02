@@ -91,8 +91,11 @@ fun HomeScreen(
     onResume: (Continue) -> Unit,
     onSearch: () -> Unit,
     onSeeAll: (String) -> Unit,
+    onLibrary: () -> Unit,
     onCategories: (String) -> Unit,
-    onAnime: (source: String, list: String) -> Unit = { _, _ -> },
+    onAnime: (source: String, list: String) -> Unit,
+    /** The Simkl screen (null: no pill for it, as for a kids viewer) */
+    onSimkl: (() -> Unit)?,
 ) {
     val rows by stremio.rows.collectAsState()
     val continueWatching by stremio.continueWatching.collectAsState()
@@ -173,7 +176,8 @@ fun HomeScreen(
 
             myList.forEach { row ->
                 val items = row.items.filter { fits(it) }
-                if (items.isNotEmpty()) item(key = "list:${row.name}") { PosterRow(row.name, items, onOpen = onOpen) }
+                // (the row holds the newest forty: See All is the whole Library)
+                if (items.isNotEmpty()) item(key = "list:${row.name}") { PosterRow(row.name, items, onMore = onLibrary, onOpen = onOpen) }
             }
             forYou?.let { row ->
                 val items = row.items.filter { fits(it) }
@@ -198,7 +202,7 @@ fun HomeScreen(
 
         var party by rememberSaveable { mutableStateOf(false) }
         if (party) PartySheet(stremio) { party = false }
-        TopBar(scrolled, chips || filter != HomeFilter.All, filter, onFilter = { filter = it }, onSearch = onSearch, onParty = { party = true }, onCategories = {
+        TopBar(scrolled, chips || filter != HomeFilter.All, filter, onFilter = { filter = it }, onSearch = onSearch, onParty = { party = true }, onSimkl = onSimkl, onCategories = {
             if (filter == HomeFilter.Anime) onAnime("anilist", "trending")
             else onCategories(if (filter == HomeFilter.Series) "series" else "movie")
         })
@@ -220,6 +224,7 @@ private fun TopBar(
     onFilter: (HomeFilter) -> Unit,
     onSearch: () -> Unit,
     onParty: () -> Unit,
+    onSimkl: (() -> Unit)?,
     onCategories: () -> Unit,
 ) {
     val shade = if (scrolled) Brush.verticalGradient(listOf(Color.Black, Color.Black.copy(alpha = 0.97f)))
@@ -249,6 +254,8 @@ private fun TopBar(
             for (f in listOf(HomeFilter.Series, HomeFilter.Movies, HomeFilter.Anime)) {
                 if (filter == HomeFilter.All || filter == f) Pill(selected = filter == f, onClick = { onFilter(if (filter == f) HomeFilter.All else f) }) { Text(f.label, color = Dx.Text, style = MaterialTheme.typography.labelMedium) }
             }
+            // (not a filter of Home: a screen of its own, Simkl's lists and the viewer's)
+            if (filter == HomeFilter.All && onSimkl != null) Pill(selected = false, onClick = onSimkl) { Text("Simkl", color = Dx.Text, style = MaterialTheme.typography.labelMedium) }
             Pill(selected = false, onClick = onCategories) {
                 Text("Categories", color = Dx.Text, style = MaterialTheme.typography.labelMedium)
                 Icon(Icons.Filled.KeyboardArrowDown, contentDescription = null, tint = Dx.Text, modifier = Modifier.size(18.dp))

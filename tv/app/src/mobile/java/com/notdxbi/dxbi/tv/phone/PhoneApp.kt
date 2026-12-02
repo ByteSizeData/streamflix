@@ -215,6 +215,9 @@ private fun Screens(stremio: Stremio) {
     val entry by nav.currentBackStackEntryAsState()
     val route = entry?.destination?.route.orEmpty()
     val libraryTab by stremio.libraryTab.collectAsState()
+    val viewer by stremio.viewer.collectAsState()
+    // (Simkl is off for a kids viewer, as everywhere else in dx.bi: no way in to its screen)
+    val simkl = viewer?.kids != true
     val tabs = Tab.entries.filter { it != Tab.Library || libraryTab }
     val tab = tabs.firstOrNull { route.substringBefore('?') == it.route }
     val haze = remember { HazeState() }
@@ -251,8 +254,25 @@ private fun Screens(stremio: Stremio) {
                         onResume = { nav.openTitle(it.title, play = true) },
                         onSearch = { nav.switchTo(Tab.Search, "search?focus=true") },
                         onSeeAll = { link -> nav.navigate("browse?link=${Uri.encode(link)}") },
+                        onLibrary = { if (libraryTab) nav.switchTo(Tab.Library) else nav.navigate("library") },
                         onCategories = { type -> nav.navigate("browse?type=$type") },
                         onAnime = { source, list -> nav.navigate("anime?source=$source&list=$list") },
+                        onSimkl = if (simkl) ({ nav.navigate("simkl") }) else null,
+                    )
+                }
+                // Simkl: its lists and every genre, and the viewer's own lists (Home's Simkl pill,
+                // Discover's menu, Profile). Each of tab, type and list may be left out
+                composable(
+                    "simkl?tab={tab}&type={type}&list={list}",
+                    arguments = listOf(navArgument("tab") { defaultValue = "" }, navArgument("type") { defaultValue = "" }, navArgument("list") { defaultValue = "" }),
+                ) { e ->
+                    com.notdxbi.dxbi.tv.phone.ui.SimklScreen(
+                        stremio,
+                        startTab = e.arguments?.getString("tab").orEmpty(),
+                        startType = e.arguments?.getString("type").orEmpty(),
+                        startList = e.arguments?.getString("list").orEmpty(),
+                        onBack = { nav.popBackStack() },
+                        onOpen = { nav.openTitle(it) },
                     )
                 }
                 // Discover anime: the big anime sites' lists (Home → Anime)
@@ -271,7 +291,12 @@ private fun Screens(stremio: Stremio) {
                 composable(Tab.Discover.route) {
                     // Popular films to start with (the model is there, empty, before anything is chosen)
                     LaunchedEffect(Unit) { if (stremio.discover.value?.request == null) stremio.discover(CINEMETA, "movie", "top") }
-                    DiscoverScreen(stremio, "Discover", onBack = null, onAnimeUltra = { nav.navigate("anime?source=anilist&list=trending") }, onOpen = { nav.openTitle(it) })
+                    DiscoverScreen(
+                        stremio, "Discover", onBack = null,
+                        onAnimeUltra = { nav.navigate("anime?source=anilist&list=trending") },
+                        onSimkl = if (simkl) ({ nav.navigate("simkl") }) else null,
+                        onOpen = { nav.openTitle(it) },
+                    )
                 }
                 composable(
                     "search?q={q}&focus={focus}",
@@ -295,6 +320,7 @@ private fun Screens(stremio: Stremio) {
                         onSettings = { nav.navigate("settings") },
                         onStremioSettings = { nav.navigate("playback") },
                         onStats = { nav.navigate("stats") },
+                        onSimkl = if (simkl) ({ nav.navigate("simkl?tab=mine") }) else null,
                     )
                 }
                 composable(

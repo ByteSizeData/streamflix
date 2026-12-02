@@ -82,6 +82,208 @@ data class AnimePage(val items: List<Title>, val more: Boolean, val error: Strin
     }
 }
 
+// ---------------------------------------------------------------------------------------------------
+// Simkl (window.__dxbi.simklBrowse): its public lists, every genre, and the viewer's own lists
+
+/** The page's lists of choices, id to name (the id may be "": "Any year") */
+private fun simklChoices(a: JSONArray?): List<Pair<String, String>> = a.objects().mapNotNull { o ->
+    if (!o.has("id") || o.isNull("id")) null else o.optString("id").let { id -> id to (o.text("name") ?: id) }
+}.distinctBy { it.first }
+
+private fun simklChoicesBy(o: JSONObject?): Map<String, List<Pair<String, String>>> =
+    if (o == null) emptyMap() else o.keys().asSequence().associateWith { simklChoices(o.optJSONArray(it)) }.filterValues { it.isNotEmpty() }
+
+/**
+ * Simkl for this viewer: connected or not, and whether their custom lists can load ([custom] "ok", or
+ * why not: "signin", "v2", "premium"). Never the key or the token: those stay in the page.
+ */
+data class SimklAccount(val connected: Boolean = false, val name: String = "", val plan: String = "", val custom: String = "signin", val hasClientId: Boolean = false) {
+    companion object {
+        fun from(o: JSONObject?) = if (o == null) SimklAccount() else SimklAccount(
+            connected = o.optBoolean("connected"),
+            name = o.text("name").orEmpty(),
+            plan = o.text("plan").orEmpty(),
+            custom = o.text("custom") ?: if (o.optBoolean("connected")) "ok" else "signin",
+            hasClientId = o.optBoolean("hasClientId"),
+        )
+    }
+}
+
+/** What the Simkl screen offers, each choice id to name: its tabs, the types, each type's lists and statuses, each tab's sorts, the years */
+data class SimklMeta(
+    val tabs: List<Pair<String, String>>,
+    val types: List<Pair<String, String>>,
+    val lists: Map<String, List<Pair<String, String>>>,
+    val statuses: Map<String, List<Pair<String, String>>>,
+    val sorts: Map<String, List<Pair<String, String>>>,
+    val years: List<Pair<String, String>>,
+    val account: SimklAccount = SimklAccount(),
+) {
+    companion object {
+        private val TRENDING = listOf("today" to "Trending today", "week" to "Trending this week", "month" to "Trending this month")
+        private val SHOWS = TRENDING + listOf("airing" to "Airing next", "premieres" to "Premieres", "aired" to "Last aired")
+        private val WATCHED = listOf("watching" to "Watching", "plantowatch" to "Plan to Watch", "completed" to "Completed", "hold" to "On Hold", "dropped" to "Dropped")
+
+        /** As dx.bi has them: shown until the page says, and for anything it leaves out */
+        val BUILT_IN = SimklMeta(
+            tabs = listOf("discover" to "Discover", "genres" to "Genres", "mine" to "My Lists", "custom" to "Custom Lists"),
+            types = listOf("tv" to "TV Shows", "anime" to "Anime", "movies" to "Movies"),
+            lists = mapOf("tv" to SHOWS, "anime" to SHOWS, "movies" to TRENDING + listOf("upcoming" to "Coming soon", "dvd" to "New on disc")),
+            statuses = mapOf("tv" to WATCHED, "anime" to WATCHED, "movies" to listOf("plantowatch" to "Plan to Watch", "completed" to "Completed", "dropped" to "Dropped")),
+            sorts = mapOf(
+                "discover" to listOf("popular" to "Most watched", "rating" to "Top rated", "rank" to "Simkl rank", "newest" to "Newest", "az" to "A to Z"),
+                "mine" to listOf("recent" to "Last watched", "added" to "Date added", "myrating" to "My rating", "rating" to "Top rated", "newest" to "Newest", "az" to "A to Z"),
+                "custom" to listOf("order" to "List order", "rating" to "Top rated", "newest" to "Newest", "az" to "A to Z"),
+            ),
+            years = listOf("" to "Any year", "2020s" to "2020s", "2010s" to "2010s", "2000s" to "2000s", "1990s" to "1990s", "older" to "Before 1990"),
+        )
+
+        fun from(o: JSONObject) = SimklMeta(
+            tabs = simklChoices(o.optJSONArray("tabs")).ifEmpty { BUILT_IN.tabs },
+            types = simklChoices(o.optJSONArray("types")).ifEmpty { BUILT_IN.types },
+            lists = BUILT_IN.lists + simklChoicesBy(o.optJSONObject("lists")),
+            statuses = BUILT_IN.statuses + simklChoicesBy(o.optJSONObject("statuses")),
+            sorts = BUILT_IN.sorts + simklChoicesBy(o.optJSONObject("sorts")),
+            years = simklChoices(o.optJSONArray("years")).ifEmpty { BUILT_IN.years },
+            account = SimklAccount.from(o.optJSONObject("account")),
+        )
+    }
+}
+
+/** One of a type's genres on Simkl: [slug] is what a page is asked for */
+data class SimklGenre(val slug: String, val name: String, val count: Int)
+
+/** A type's genres, or why there are none */
+data class SimklGenres(val genres: List<SimklGenre>, val error: String?) {
+    companion object {
+        fun from(o: JSONObject?) = if (o == null) SimklGenres(emptyList(), "Simkl didn't answer. Try again.")
+        else SimklGenres(
+            o.optJSONArray("genres").objects().mapNotNull { g -> g.text("slug")?.let { SimklGenre(it, g.text("name") ?: it, g.optInt("count")) } }.distinctBy { it.slug },
+            o.text("error"),
+        )
+    }
+}
+
+/** One of the viewer's custom lists on Simkl: its name, how many titles, and a few of their posters */
+data class SimklList(val id: String, val name: String, val count: Int, val kind: String, val posters: List<String>)
+
+/** The viewer's custom lists, why there are none, or what they need first ([needs] "signin", "v2", "premium") */
+data class SimklLists(val lists: List<SimklList>, val error: String?, val needs: String?) {
+    companion object {
+        fun from(o: JSONObject?) = if (o == null) SimklLists(emptyList(), "Simkl didn't answer. Try again.", null)
+        else SimklLists(
+            o.optJSONArray("lists").objects().mapNotNull { l ->
+                l.text("id")?.let { id -> SimklList(id, l.text("name") ?: "Untitled list", l.optInt("count"), l.optString("kind"), l.optJSONArray("posters").strings().filter { it.startsWith("http") }) }
+            }.distinctBy { it.id },
+            o.text("error"),
+            o.text("needs"),
+        )
+    }
+}
+
+/**
+ * A title in one of Simkl's lists. [key] and [simkl] (its Simkl id, 0 when the page didn't say) name
+ * it to the page ([Stremio.simklOpen]); [id] is where it opens in Stremio, or "" until the page has
+ * looked it up; [sub] is its one line under the name.
+ */
+data class SimklItem(
+    val key: String,
+    val simkl: Long,
+    val kind: String,
+    val type: String,
+    val id: String,
+    val name: String,
+    val poster: String?,
+    val year: Int?,
+    val sub: String,
+    val scores: List<Badge>,
+) {
+    /** As a poster: its art and Simkl's scores on it */
+    val title: Title = Title(id = id, type = type, name = name, poster = poster, year = year?.toString(), badges = scores)
+
+    companion object {
+        /** (a title opens as a film or a series, nothing else: "anime" or "tv" would open as a film) */
+        fun opensAs(type: String, kind: String = "") = when (type) {
+            "movie", "series" -> type
+            "movies", "film" -> "movie"
+            else -> if (kind == "movies") "movie" else "series"
+        }
+
+        fun from(o: JSONObject): SimklItem? {
+            val kind = o.optString("kind")
+            val type = opensAs(o.optString("type"), kind)
+            val id = o.text("id").orEmpty()
+            val simkl = o.optLong("simkl")
+            val key = o.text("key") ?: if (simkl > 0) "simkl:$simkl" else if (id.isNotEmpty()) "$type:$id" else return null
+            return SimklItem(
+                key = key,
+                simkl = simkl,
+                kind = kind,
+                type = type,
+                id = id,
+                name = o.optString("name"),
+                poster = o.text("poster")?.takeIf { it.startsWith("http") },
+                year = if (o.isNull("year")) null else o.optInt("year").takeIf { it > 0 },
+                sub = o.text("sub").orEmpty(),
+                scores = o.optJSONArray("scores").objects().mapNotNull { b -> b.text("value")?.let { Badge(b.optString("label"), it) } },
+            )
+        }
+    }
+}
+
+/** A page of a Simkl list, why there's none, or what the tab needs first ([needs] "signin", "v2", "premium") */
+data class SimklPage(val items: List<SimklItem>, val more: Boolean, val total: Int, val error: String?, val needs: String?, val note: String?) {
+    companion object {
+        fun from(o: JSONObject?) = if (o == null) SimklPage(emptyList(), false, 0, "Simkl didn't answer. Try again.", null, null)
+        else SimklPage(
+            // (the grid's keys: the same one twice would crash it)
+            o.optJSONArray("items").objects().mapNotNull(SimklItem::from).distinctBy { it.key },
+            o.optBoolean("more"),
+            o.optInt("total"),
+            o.text("error"),
+            o.text("needs"),
+            o.text("note"),
+        )
+    }
+}
+
+/** Where a Simkl title opens in Stremio ([type] "movie" or "series", null when the page didn't say, and its id), or why it can't */
+data class SimklAddress(val type: String?, val id: String, val error: String?) {
+    companion object {
+        fun from(o: JSONObject?): SimklAddress {
+            val id = o?.text("id").orEmpty()
+            return SimklAddress(
+                o?.optString("type")?.takeIf { it == "movie" || it == "series" },
+                id,
+                if (o == null) "Simkl didn't answer. Try again." else o.text("error") ?: if (id.isEmpty()) "Couldn't find where this title opens. Try again." else null,
+            )
+        }
+    }
+}
+
+/**
+ * A Simkl sign-in as it stands: [state] "idle", "waiting" (a [code] to type at [url]), "connected" or
+ * "failed" (with [error]). The page does the asking and keeps the key.
+ */
+data class SimklSignIn(val state: String, val code: String, val url: String, val error: String?) {
+    companion object {
+        /** (only Simkl's own site is ever opened, whatever came back) */
+        private fun pinUrl(u: String?) = u?.takeIf { Regex("^https://(www\\.)?simkl\\.com/", RegexOption.IGNORE_CASE).containsMatchIn(it) } ?: "https://simkl.com/pin"
+
+        fun from(o: JSONObject?) = if (o == null) null else SimklSignIn(o.text("state") ?: "idle", o.text("code").orEmpty(), pinUrl(o.text("url")), o.text("error"))
+
+        /** What starting a sign-in answers: the code to type, or why none came */
+        fun started(o: JSONObject?): SimklSignIn {
+            val code = o?.text("code")
+            return when {
+                o == null -> SimklSignIn("failed", "", "", "Simkl didn't answer. Try again.")
+                o.text("error") != null || code == null -> SimklSignIn("failed", "", "", o.text("error") ?: "Simkl didn't give a code. Try again.")
+                else -> SimklSignIn("waiting", code, pinUrl(o.text("url")), null)
+            }
+        }
+    }
+}
+
 enum class Load { None, Loading, Ready, Err }
 
 private fun load(o: JSONObject, key: String = "state") = when (o.optString(key)) {

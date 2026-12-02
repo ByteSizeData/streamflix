@@ -73,7 +73,11 @@ final class Stremio {
 
         page.onState = { [weak self] field, data in self?.apply(field, data, save: true) }
         page.onReady = { [weak self] in self?.started() }
-        page.onGone = { [weak self] in self?.ready = false }
+        page.onGone = { [weak self] in
+            self?.ready = false
+            // (the page that held Discover's catalog is gone: a See All on screen asks for its own again)
+            self?.discoverLink = nil
+        }
         page.onToast = { [weak self] text in self?.show(text) }
         page.onPlay = { [weak self] json in self?.handOver(json) }
         page.onControl = { [weak self] c in self?.playback?.control(c) }
@@ -146,6 +150,8 @@ final class Stremio {
             try? await Task.sleep(for: .milliseconds(400))
             await loadHome()
             refreshExtras()
+            // (the Simkl screen's choices, and whether Simkl is connected: nothing is fetched for them)
+            await loadSimklMeta()
         }
     }
 
@@ -173,7 +179,7 @@ final class Stremio {
         extrasTask?.cancel()
         extrasTask = Task {
             if let v = await dx("phone.viewers") as? JSON {
-                viewers = v.objects("list").map { Viewer(id: $0.string("id"), name: $0.string("name")) }
+                viewers = v.objects("list").map { Viewer(id: $0.string("id"), name: $0.string("name"), kids: $0.bool("kids")) }
                 viewer = viewers.first { $0.id == v.string("current") } ?? viewers.first
             }
             if let l = await dx("phone.layout") as? JSON {
@@ -313,6 +319,133 @@ final class Stremio {
         }
     }
 
+    // MARK: - Simkl: the Simkl screen's data (dx.bi's simklBrowse)
+
+    /** What the Simkl screen offers and whether Simkl is connected, as the page last said */
+    var simklMeta = SimklMeta()
+    /** Simkl's genres by type ("tv", "anime", "movies"), once the page has given them */
+    var simklGenreLists: [String: [SimklOption]] = [:]
+    /** Goes up when the viewer's Simkl changes (connected, disconnected, another viewer): their lists are asked for again */
+    var simklEpoch = 0
+    /** Simkl's grids as they were left, by what they show (Back from a title comes back to them) */
+    @ObservationIgnored var simklBrowse: [String: SimklGrid] = [:]
+    /** The viewer's custom lists as they were last listed, by kind */
+    @ObservationIgnored var simklLists: [String: [SimklCustomList]] = [:]
+
+    /**
+     * One of simklBrowse's calls: its answer, or nil when the page didn't answer. It waits for the page
+     * first (the page takes a few seconds to start, and a call made before that sits out its whole timeout)
+     */
+    private func simklCall(_ method: String, _ args: [Any] = [], timeout: Double = 20) async -> JSON? {
+        var waits = 0
+        while !ready, waits < 50 {
+            try? await Task.sleep(for: .milliseconds(300))
+            waits += 1
+        }
+        guard ready else { return nil }
+        return await ask("dx", ["method": "simklBrowse.\(method)", "args": args], timeout: timeout) as? JSON
+    }
+
+    @discardableResult
+    func loadSimklMeta() async -> SimklMeta {
+        if let o = await simklCall("meta") {
+            let next = SimklMeta(o)
+            if next != simklMeta { simklMeta = next }
+        }
+        return simklMeta
+    }
+
+    /** A type's genres (their slug as the id), kept once they came; else what went wrong */
+    func simklGenres(_ type: String) async -> (genres: [SimklOption], error: String?) {
+        if let kept = simklGenreLists[type], !kept.isEmpty { return (kept, nil) }
+        guard let o = await simklCall("genres", [type], timeout: 40) else { return ([], "Simkl didn't answer. Try again.") }
+        let genres = SimklOption.list(o["genres"])
+        if !genres.isEmpty { simklGenreLists[type] = genres }
+        return (genres, o.text("error"))
+    }
+
+    /** The viewer's custom lists of a kind ("all", "tv", "anime", "movies"), or why there are none */
+    /// [refresh]: Simkl is asked again now, past what the page keeps (a list made minutes ago shows)
+    func simklCustomLists(_ kind: String, refresh: Bool = false) async -> (lists: [SimklCustomList], error: String?, needs: String?) {
+        guard let o = await simklCall("customLists", [kind, refresh], timeout: 60) else { return ([], "Simkl didn't answer. Try again.", nil) }
+        var seen = Set<String>()
+        let lists = o.objects("lists").map { SimklCustomList($0) }.filter { !$0.id.isEmpty && seen.insert($0.id).inserted }
+        return (lists, o.text("error"), o.text("needs"))
+    }
+
+    /** A page of a Simkl grid (60 titles), or why there's none. [refresh]: Simkl is asked again now (Refresh, Try Again) */
+    func simklPage(_ query: SimklQuery, page: Int, refresh: Bool = false) async -> SimklPage {
+        SimklPage(await simklCall("page", [query.json(page: page, refresh: refresh)], timeout: 60))
+    }
+
+    /**
+     * Where a poster opens: Stremio's type and id for it (the page looks them up when the list didn't
+     * have them), or what went wrong. The page is given the item itself, not only its key: it may have
+     * started again since it sent the item, and would no longer know the key
+     */
+    func simklOpen(_ item: SimklItem) async -> (ref: TitleRef?, error: String?) {
+        let known = !item.title.id.isEmpty && !item.title.type.isEmpty
+        // (the page is away and the list said where the title is: no need to wait for it)
+        if known, !ready { return (item.title.ref, nil) }
+        let answer = await simklCall("open", [item.json], timeout: known ? 10 : 40)
+        if let answer, let id = answer.text("id"), let type = answer.text("type") {
+            return (TitleRef(type: type, id: id, name: item.title.name), nil)
+        }
+        if let said = answer?.text("error") { return (nil, said) }
+        if known { return (item.title.ref, nil) }
+        return (nil, "Simkl didn't answer. Try again.")
+    }
+
+    /**
+     * Starts signing this viewer in to Simkl: the code to type once Simkl has issued it, or what went
+     * wrong. [clientId]: what the viewer pasted, or "" for the one that is kept. The page goes on
+     * waiting for Simkl by itself; simklConnecting says where it stands
+     */
+    func simklConnect(clientId: String) async -> SimklSignIn {
+        var answer = SimklSignIn()
+        if let o = await simklCall("connect", [clientId], timeout: 45) {
+            answer = SimklSignIn(o)
+        } else {
+            answer.error = "Simkl didn't answer. Try again."
+        }
+        // (connect answers { code, url } or { error }: where it stands is read from those)
+        if answer.error == nil, !answer.code.isEmpty {
+            answer.state = "waiting"
+            return answer
+        }
+        if answer.error == nil, let now = await simklConnecting(), now.state == "connected" {
+            // (no code to type: Simkl took the sign-in as it was)
+            answer.state = "connected"
+            return answer
+        }
+        answer.state = "failed"
+        if answer.error == nil { answer.error = "Simkl didn't give a code. Try again." }
+        return answer
+    }
+
+    /** Where the sign-in stands (asked about once a second while the Connect Simkl sheet waits) */
+    func simklConnecting() async -> SimklSignIn? {
+        guard let o = await simklCall("connecting") else { return nil }
+        return SimklSignIn(o)
+    }
+
+    func simklCancelConnect() async {
+        _ = await simklCall("cancelConnect")
+    }
+
+    /** The viewer's Simkl changed (connected, disconnected, another viewer): what was kept of their lists goes, and the page says where things stand */
+    func simklChanged() async {
+        simklBrowse = simklBrowse.filter { !$0.key.hasPrefix("mine/") && !$0.key.hasPrefix("custom/") }
+        simklLists = [:]
+        simklEpoch += 1
+        await loadSimklMeta()
+    }
+
+    func simklDisconnect() async {
+        _ = await simklCall("disconnect", [], timeout: 30)
+        await simklChanged()
+    }
+
     // MARK: - Details
 
     private func path(_ resource: String, _ type: String, _ id: String) -> JSON {
@@ -399,15 +532,26 @@ final class Stremio {
         }
     }
 
+    /** The Discover link asked for last: a row's See All shows the catalog only once it's its own (nil: none, or a genre was picked since) */
+    var discoverLink: String?
+
     /** A Discover link (a row's See All: #/discover/<addon>/<type>/<catalog>?genre=…) */
     func discover(link: String) {
         guard let m = link.wholeMatch(of: /#\/discover\/([^\/]+)\/([^\/]+)\/([^\/?]+)(?:\?(.*))?/) else { return }
         let decode = { (s: Substring) in String(s).removingPercentEncoding ?? String(s) }
         var extra: [[String]] = []
         for pair in (m.output.4 ?? "").split(separator: "&") where pair.contains("=") {
+            // ("genre=" has nothing after the =: it is left out, not read past its end)
             let kv = pair.split(separator: "=", maxSplits: 1)
-            extra.append([decode(kv[0]), decode(kv[1])])
+            if kv.count == 2 { extra.append([decode(kv[0]), decode(kv[1])]) }
         }
+        if link != discoverLink {
+            // (the catalog before isn't this one: its titles go now, not when the new ones arrive)
+            discover?.items = []
+            discover?.state = .loading
+            discover?.nextPage = false
+        }
+        discoverLink = link
         discover(base: decode(m.output.1), type: decode(m.output.2), catalog: decode(m.output.3), extra: extra)
     }
 
@@ -419,6 +563,8 @@ final class Stremio {
     /** The same catalog with another genre (nil: all) */
     func discoverGenre(_ genre: String?) {
         guard let request = discover?.request, let path = request.object("path") else { return }
+        // (what shows next is no row's own link: a See All coming back into view loads its own again)
+        discoverLink = nil
         var extra = ((path["extra"] as? [Any]) ?? []).compactMap { $0 as? [String] }.filter { $0.first != "genre" }
         if let genre { extra.append(["genre", genre]) }
         discover(base: request.string("base"), type: path.string("type"), catalog: path.string("id"), extra: extra)
@@ -528,6 +674,8 @@ final class Stremio {
         Task {
             await dx("viewers.select", id)
             refreshExtras()
+            // (Simkl is connected per viewer: this one's lists, not the last one's)
+            await simklChanged()
         }
     }
 

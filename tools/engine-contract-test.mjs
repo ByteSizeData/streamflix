@@ -30,7 +30,7 @@ function block(text, opening, multiline = false) {
 
 // 1. dx.bi's features the native screens call through window.__dxbi (the engine's "dx" op)
 const api = block(plugin, "  const api = {");
-for (const name of ["settings", "viewers", "whoIsWatching", "homeLayout", "episodes", "calendarFill", "skipSegments",
+for (const name of ["settings", "viewers", "whoIsWatching", "homeLayout", "simklBrowse", "episodes", "calendarFill", "skipSegments",
   "openTrailer", "partyInfo", "partyLeave", "quickPlayNext", "streamHints", "titleColourOf"]) {
   assert.match(api, new RegExp(`\\n\\s+(async\\s+)?${name}\\b`), `plugin api still has ${name}`);
 }
@@ -45,7 +45,10 @@ assert.match(phone, /this\.libraryStreams\(state, items\)/, "regular detail stre
 assert.match(phone, /\n\s+async libraryLink\(/, "a library file plays through a player link");
 for (const [owner, method] of [["hero", "load"], ["hero", "background"], ["myList", "groups"], ["forYou", "seed"], ["forYou", "saved"], ["forYou", "load"],
   ["episodes", "refresh"], ["homeLayout", "data"], ["homeLayout", "save"], ["viewers", "current"], ["viewers", "list"], ["viewers", "select"],
-  ["reviews", "load"], ["reviews", "wikipedia"], ["reviews", "tmdb"], ["quickPlay", "memory"], ["quickPlay", "play"], ["streamChoice", "choose"], ["streamChoice", "spares"]]) {
+  ["reviews", "load"], ["reviews", "wikipedia"], ["reviews", "tmdb"], ["quickPlay", "memory"], ["quickPlay", "play"], ["streamChoice", "choose"], ["streamChoice", "spares"],
+  // the Simkl screen (its pages of titles, opening one) and its own Connect Simkl sheet
+  ["simklBrowse", "meta"], ["simklBrowse", "genres"], ["simklBrowse", "customLists"], ["simklBrowse", "page"], ["simklBrowse", "open"],
+  ["simklBrowse", "connect"], ["simklBrowse", "connecting"], ["simklBrowse", "cancelConnect"], ["simklBrowse", "disconnect"]]) {
   assert.match(block(plugin, `  const ${owner} = {`), new RegExp(`\\n    (async )?${method}\\(`), `${owner}.${method} (used by api.phone or the phone app)`);
 }
 console.log("PASS the plugin's api has what the phone app calls");

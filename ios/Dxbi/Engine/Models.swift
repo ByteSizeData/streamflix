@@ -126,6 +126,234 @@ struct AnimePage: Hashable {
     }
 }
 
+// MARK: - Simkl (window.__dxbi.simklBrowse)
+
+/** Something to pick on the Simkl screen: a tab, a type, a list, a status, a genre, a sort, a year */
+struct SimklOption: Hashable, Identifiable {
+    var id: String
+    var name: String
+
+    /** [{ id, name }] as the page sends them (a genre comes as { slug, name, count }); anything else is left out */
+    static func list(_ value: Any?) -> [SimklOption] {
+        guard let all = value as? [Any] else { return [] }
+        var out: [SimklOption] = []
+        var seen = Set<String>()
+        for entry in all {
+            guard let o = entry as? JSON else { continue }
+            // ("Any year" has the id "": it is kept, by its name)
+            let id = o.text("id") ?? o.string("slug")
+            let name = o.text("name") ?? id
+            if name.isEmpty || !seen.insert(id).inserted { continue }
+            out.append(SimklOption(id: id, name: name))
+        }
+        return out
+    }
+
+    /** { tv: [...], anime: [...], movies: [...] }; a key with nothing in it is left out */
+    static func byKey(_ value: Any?) -> [String: [SimklOption]] {
+        guard let o = value as? JSON else { return [:] }
+        var out: [String: [SimklOption]] = [:]
+        for (key, options) in o {
+            let found = list(options)
+            if !found.isEmpty { out[key] = found }
+        }
+        return out
+    }
+
+    /** The choices the app ships with, as (id, name) */
+    static func of(_ pairs: [(String, String)]) -> [SimklOption] {
+        pairs.map { SimklOption(id: $0.0, name: $0.1) }
+    }
+}
+
+/** What the Simkl screen offers, and the viewer's Simkl account (simklBrowse.meta: it asks nothing of the internet) */
+struct SimklMeta: Hashable {
+    var tabs: [SimklOption] = SimklMeta.shippedTabs
+    var types: [SimklOption] = SimklMeta.shippedTypes
+    /** Discover's lists, by type */
+    var lists: [String: [SimklOption]] = SimklMeta.shippedLists
+    /** My Lists' statuses, by type */
+    var statuses: [String: [SimklOption]] = SimklMeta.shippedStatuses
+    /** The sorts, by tab: "discover" (Genres uses it too), "mine", "custom" */
+    var sorts: [String: [SimklOption]] = SimklMeta.shippedSorts
+    var years: [SimklOption] = SimklMeta.shippedYears
+    var connected = false
+    /** Their Simkl name ("" when it isn't known) */
+    var name = ""
+    /** "free", "pro", "vip" or "" */
+    var plan = ""
+    /** Whether Custom Lists can load: "ok", or why not ("signin", "v2", "premium") */
+    var custom = ""
+    /** A Simkl client ID is kept for this viewer */
+    var hasClientId = false
+
+    // What the page offers, as the app ships it (shown until the page has answered, and for anything it leaves out)
+    static let shippedTabs: [SimklOption] = SimklOption.of([("discover", "Discover"), ("genres", "Genres"), ("mine", "My Lists"), ("custom", "Custom Lists")])
+    static let shippedTypes: [SimklOption] = SimklOption.of([("tv", "TV Shows"), ("anime", "Anime"), ("movies", "Movies")])
+    static let shippedShowLists: [SimklOption] = SimklOption.of([("today", "Trending today"), ("week", "Trending this week"), ("month", "Trending this month"), ("airing", "Airing next"), ("premieres", "Premieres"), ("aired", "Last aired")])
+    static let shippedMovieLists: [SimklOption] = SimklOption.of([("today", "Trending today"), ("week", "Trending this week"), ("month", "Trending this month"), ("upcoming", "Coming soon"), ("dvd", "New on disc")])
+    static let shippedLists: [String: [SimklOption]] = ["tv": SimklMeta.shippedShowLists, "anime": SimklMeta.shippedShowLists, "movies": SimklMeta.shippedMovieLists]
+    static let shippedShowStatuses: [SimklOption] = SimklOption.of([("watching", "Watching"), ("plantowatch", "Plan to Watch"), ("completed", "Completed"), ("hold", "On Hold"), ("dropped", "Dropped")])
+    static let shippedMovieStatuses: [SimklOption] = SimklOption.of([("plantowatch", "Plan to Watch"), ("completed", "Completed"), ("dropped", "Dropped")])
+    static let shippedStatuses: [String: [SimklOption]] = ["tv": SimklMeta.shippedShowStatuses, "anime": SimklMeta.shippedShowStatuses, "movies": SimklMeta.shippedMovieStatuses]
+    static let shippedPublicSorts: [SimklOption] = SimklOption.of([("popular", "Most watched"), ("rating", "Top rated"), ("rank", "Simkl rank"), ("newest", "Newest"), ("az", "A to Z")])
+    static let shippedMineSorts: [SimklOption] = SimklOption.of([("recent", "Last watched"), ("added", "Date added"), ("myrating", "My rating"), ("rating", "Top rated"), ("newest", "Newest"), ("az", "A to Z")])
+    static let shippedCustomSorts: [SimklOption] = SimklOption.of([("order", "List order"), ("rating", "Top rated"), ("newest", "Newest"), ("az", "A to Z")])
+    static let shippedSorts: [String: [SimklOption]] = ["discover": SimklMeta.shippedPublicSorts, "mine": SimklMeta.shippedMineSorts, "custom": SimklMeta.shippedCustomSorts]
+    static let shippedYears: [SimklOption] = SimklOption.of([("", "Any year"), ("2020s", "2020s"), ("2010s", "2010s"), ("2000s", "2000s"), ("1990s", "1990s"), ("older", "Before 1990")])
+
+    init() {}
+
+    init(_ o: JSON) {
+        // (the screen knows these four tabs: one it doesn't know couldn't be drawn)
+        let known = Set(SimklMeta.shippedTabs.map { $0.id })
+        let givenTabs = SimklOption.list(o["tabs"]).filter { known.contains($0.id) }
+        if !givenTabs.isEmpty { tabs = givenTabs }
+        // ("All" is Custom Lists' own, added by the screen)
+        let givenTypes = SimklOption.list(o["types"]).filter { $0.id != "all" }
+        if !givenTypes.isEmpty { types = givenTypes }
+        for (key, options) in SimklOption.byKey(o["lists"]) { lists[key] = options }
+        for (key, options) in SimklOption.byKey(o["statuses"]) { statuses[key] = options }
+        for (key, options) in SimklOption.byKey(o["sorts"]) { sorts[key] = options }
+        let givenYears = SimklOption.list(o["years"])
+        if !givenYears.isEmpty { years = givenYears }
+        let account = o.object("account")
+        connected = account?.bool("connected") ?? false
+        name = account?.string("name") ?? ""
+        plan = (account?.string("plan") ?? "").lowercased()
+        custom = account?.string("custom") ?? ""
+        hasClientId = account?.bool("hasClientId") ?? false
+    }
+}
+
+/** What a Simkl grid shows: the query of simklBrowse.page, without its page */
+struct SimklQuery: Hashable {
+    /** "discover", "genres", "mine" or "custom" */
+    var tab = "discover"
+    /** "tv", "anime" or "movies" (Custom Lists: "all" too) */
+    var type = "tv"
+    /** Discover: a list. Genres: a genre's slug. My Lists: a status. Custom Lists: one of their lists ("": none picked yet) */
+    var list = ""
+    var sort = ""
+    var year = ""
+
+    var key: String { "\(tab)/\(type)/\(list)/\(sort)/\(year)" }
+
+    /** As the page takes it: JSON types only. [refresh]: Simkl is asked again now, whatever the page has kept */
+    func json(page: Int, refresh: Bool = false) -> JSON {
+        var out: JSON = ["tab": tab, "type": type, "list": list, "sort": sort, "year": year, "page": page]
+        if refresh { out["refresh"] = true }
+        return out
+    }
+}
+
+/** A title on a Simkl grid. Its Stremio id can be unknown until it is opened (simklBrowse.open looks it up) */
+struct SimklItem: Hashable, Identifiable {
+    /** The item's key ("simkl:<n>"): what the grid tells its posters apart by */
+    var id: String
+    /** Simkl's own id */
+    var simkl: Int
+    /** "tv", "anime" or "movies" */
+    var kind: String
+    /** The poster, the name, the year and the scores. Its type and id are Stremio's (the id is "" while it isn't known) */
+    var title: Title
+    /** One line about it: "Ended · 26 eps", "S01E07 · 9 left", "#195" */
+    var sub: String
+
+    init(_ o: JSON) {
+        let read = Title(o)
+        let number = o.int("simkl", Int(o.string("simkl")) ?? 0)
+        title = read
+        simkl = number
+        kind = o.string("kind")
+        sub = o.string("sub")
+        id = o.text("key") ?? (number > 0 ? "simkl:\(number)" : "\(read.type):\(read.id):\(read.name)")
+    }
+
+    /** As simklBrowse.open takes it: the item itself, not only its key (the page may have started again and forgotten the key) */
+    var json: JSON {
+        ["key": id, "simkl": simkl, "kind": kind, "type": title.type, "id": title.id]
+    }
+}
+
+/** A page of a Simkl grid (simklBrowse.page), or why there's none */
+struct SimklPage: Hashable {
+    var items: [SimklItem]
+    var more: Bool
+    /** How many titles there are after the filters (0: not known) */
+    var total: Int
+    /** A sentence for the screen */
+    var error: String?
+    /** Why the tab can't load: "signin", "v2", "premium" (nil: it can) */
+    var needs: String?
+    /** A line about the list: "Updated 2 hours ago" */
+    var note: String?
+
+    init(_ o: JSON?) {
+        guard let o else {
+            items = []
+            more = false
+            total = 0
+            error = "Simkl didn't answer. Try again."
+            return
+        }
+        items = o.objects("items").map { SimklItem($0) }
+        more = o.bool("more")
+        total = o.int("total")
+        error = o.text("error")
+        needs = o.text("needs")
+        note = o.text("note")
+    }
+}
+
+/** A Simkl grid as it was left: its pages so far (Back from a title, or the same choice again, comes back to them) */
+struct SimklGrid: Hashable {
+    var items: [SimklItem]
+    var page: Int
+    var more: Bool
+    var total: Int
+    var note: String?
+}
+
+/** One of the viewer's custom lists (simklBrowse.customLists) */
+struct SimklCustomList: Hashable, Identifiable {
+    var id: String
+    var name: String
+    var count: Int
+    /** "tv", "anime", "movies" or "mixed" */
+    var kind: String
+    /** The first of its posters */
+    var posters: [String]
+
+    init(_ o: JSON) {
+        id = o.string("id")
+        name = o.string("name")
+        count = o.int("count")
+        kind = o.string("kind")
+        posters = o.strings("posters").filter { !$0.isEmpty }
+    }
+}
+
+/** Where a Simkl sign-in stands (simklBrowse.connect, simklBrowse.connecting) */
+struct SimklSignIn: Hashable {
+    /** "idle", "waiting" (the code is out), "connected" or "failed" */
+    var state = "idle"
+    /** The code to type at Simkl */
+    var code = ""
+    /** Where to type it */
+    var url = ""
+    var error: String?
+
+    init() {}
+
+    init(_ o: JSON) {
+        state = o.text("state") ?? "idle"
+        code = o.string("code")
+        url = o.string("url")
+        error = o.text("error")
+    }
+}
+
 /** A title to open (what navigation carries) */
 struct TitleRef: Hashable {
     var type: String
@@ -586,6 +814,8 @@ struct Setting: Identifiable {
 struct Viewer: Identifiable, Hashable {
     var id: String
     var name: String
+    /** A kids profile (Simkl is off for it) */
+    var kids = false
 }
 
 struct HomeLayout {

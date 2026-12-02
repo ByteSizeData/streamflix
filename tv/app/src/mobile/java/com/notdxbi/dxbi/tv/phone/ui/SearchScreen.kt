@@ -176,18 +176,22 @@ fun PosterGrid(items: List<Title>, loading: Boolean, header: String? = null, onE
  * and Categories open (then with Back, and [title] for the row).
  */
 @Composable
-fun DiscoverScreen(stremio: Stremio, title: String, onBack: (() -> Unit)?, onAnimeUltra: (() -> Unit)? = null, onOpen: (Title) -> Unit) {
+fun DiscoverScreen(stremio: Stremio, title: String, onBack: (() -> Unit)?, onAnimeUltra: (() -> Unit)? = null, onSimkl: (() -> Unit)? = null, onOpen: (Title) -> Unit) {
     val discover by stremio.discover.collectAsState()
     val d = discover
     Column(Modifier.fillMaxSize().background(Dx.Background).windowInsetsPadding(WindowInsets.safeDrawing)) {
         ScreenTitle(title, onBack)
         if (d != null) LazyRow(contentPadding = PaddingValues(horizontal = Gutter, vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             val types = d.types.filter { it.link != null }
-            // (Anime Ultra at the end of the menu, beside Films, Series and Anime)
-            val ultra = onAnimeUltra?.let { listOf("Anime Ultra ✦" to ANIME_ULTRA) }.orEmpty()
-            if (types.size > 1 || ultra.isNotEmpty()) item {
-                PickMenu(types.firstOrNull { it.selected }?.name?.let(::typeLabel) ?: "Type", types.map { typeLabel(it.name) to it.link!! } + ultra) {
-                    if (it == ANIME_ULTRA) onAnimeUltra?.invoke() else stremio.discover(it)
+            // (Anime Ultra and Simkl at the end of the menu, beside Films, Series and Anime: screens of their own)
+            val extras = listOfNotNull(onAnimeUltra?.let { "Anime Ultra ✦" to ANIME_ULTRA }, onSimkl?.let { "Simkl" to SIMKL_MENU })
+            if (types.size > 1 || extras.isNotEmpty()) item {
+                PickMenu(types.firstOrNull { it.selected }?.name?.let(::typeLabel) ?: "Type", types.map { typeLabel(it.name) to it.link!! } + extras) {
+                    when (it) {
+                        ANIME_ULTRA -> onAnimeUltra?.invoke()
+                        SIMKL_MENU -> onSimkl?.invoke()
+                        else -> stremio.discover(it)
+                    }
                 }
             }
             val catalogs = d.catalogs.filter { it.link != null }
@@ -208,8 +212,9 @@ fun DiscoverScreen(stremio: Stremio, title: String, onBack: (() -> Unit)?, onAni
     }
 }
 
-/** (what the type menu's Anime Ultra stands for: not a Discover link) */
+/** (what the type menu's Anime Ultra and Simkl stand for: not Discover links) */
 private const val ANIME_ULTRA = "#anime-ultra"
+private const val SIMKL_MENU = "#simkl"
 
 private fun typeLabel(type: String) = when (type) {
     "movie" -> "Films"

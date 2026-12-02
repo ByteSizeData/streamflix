@@ -1406,6 +1406,30 @@
     }
     const route = (location.hash || "#/").replace(/^#\/?/, "").split(/[/?]/)[0];
     if (!route || route === "board") return false;
+    // Stremio's Library and Continue Watching write their sort into the address as two more steps of
+    // history, and again each time Back comes back to them from another page, so Back went to the same
+    // page two or more times before leaving it (it looked dead). There, steps that land on the same page
+    // are passed over, and Back leaves the page. (Elsewhere such a step is the viewer's own, a genre
+    // picked in Discover say, and Back undoes it as before.)
+    if (route === "library" || route === "continuewatching") {
+      const page = (hash) => (hash || "#/").replace(/\?.*$/, "");
+      const from = page(location.hash);
+      let left = 20;
+      const step = () => {
+        let timer = 0;
+        const landed = () => {
+          clearTimeout(timer);
+          window.removeEventListener("popstate", landed);
+          if (page(location.hash) === from && --left > 0) step();
+        };
+        window.addEventListener("popstate", landed);
+        // (no step before this one: nothing comes)
+        timer = setTimeout(() => window.removeEventListener("popstate", landed), 1500);
+        history.back();
+      };
+      step();
+      return true;
+    }
     history.back();
     return true;
   };

@@ -1482,6 +1482,7 @@
   // another setup's titles. Configured URLs can contain credentials: never persist the scope key.
   const metadataSource = {
     language: "en-US", addons: [], key: null, generation: 0, at: 0, pending: null,
+    signedIn: null, // into a Stremio account (null: not read yet)
 
     refresh() {
       if (this.pending) return this.pending;
@@ -1492,6 +1493,8 @@
         if (!getState) return;
         const ctx = await getState("ctx").catch(() => null);
         if (!ctx || !ctx.profile) return;
+        // (Stremio's Library pages draw nothing signed out: see libraryLocal)
+        this.signedIn = !!(ctx.profile.auth && ctx.profile.auth.key);
         const language = String(ctx.profile.settings?.interfaceLanguage || "en-US").replace(/_/g, "-");
         const addons = (Array.isArray(ctx.profile.addons) ? ctx.profile.addons : []).filter((a) => a && typeof a.transportUrl === "string" && a.manifest);
         const account = ctx.profile.uid || ctx.profile.auth?.user?._id || ctx.profile.auth?.user?.id || null;
@@ -3243,6 +3246,8 @@
         this.player(e);
         return;
       }
+      // OK on a row's See All: dx.bi opens it itself (see seeAll)
+      if (seeAll.key(e)) return;
       this.afterPick(e);
       if (!NAV_KEYS.includes(e.key) || e.ctrlKey || e.metaKey || e.altKey) return;
       // A held direction on a TV remote repeats faster than a stick can draw: the presses queued up
@@ -3274,9 +3279,11 @@
         }
         this.lastRepeat = now;
       }
-      // Anime Ultra steers its own screen: where its buttons and posters are is known from their
-      // order, so nothing on the page (nor the Discover page under it) is measured for a press
-      if (IN_TV && this.DIRS[e.key] && animeUltra.panel && animeUltra.nav(e)) {
+      // Anime Ultra and the Simkl page steer their own screens: where their buttons and posters are is
+      // known from their order, so nothing on the page (nor the page under it) is measured for a press.
+      // (false from the Simkl page: a dialog lies over it, and the arrows are that dialog's)
+      const screen = IN_TV && this.DIRS[e.key] ? (simklPage.panel ? simklPage : animeUltra.panel ? animeUltra : null) : null;
+      if (screen && screen.nav(e)) {
         e.preventDefault();
         e.stopImmediatePropagation();
         return;
@@ -10054,6 +10061,990 @@
     },
   };
 
+  // ---------------------------------------------------------------------------
+  // The Simkl page (computer and TV): Simkl's own lists (what's trending, airing and coming), every
+  // genre, and the viewer's lists and custom lists, over whatever page it was opened from. The data is
+  // simklBrowse's; this is the screen. Built as Anime Ultra is: a panel on the page's body, rows of
+  // buttons, then posters added a page at a time. On a TV it steers the remote itself (nav), Back
+  // closes it (api.closeAnimeUltra, which the TV app already calls), and inside a custom list Back
+  // goes to the list of lists first. Ways in: the "Simkl" tab it adds to Stremio's top bar, the end
+  // of Discover's first menu, "Browse Simkl" in the Simkl dialog, and See All on Home's Simkl rows.
+  // The phone and iPad apps have their own Simkl screens.
+  // ---------------------------------------------------------------------------
+
+  const simklPage = {
+    panel: null,
+    parts: null, // the open panel's { head, top, body }
+    over: "", // the address it was opened over: it closes when that changes
+    from: null, // what opened it: the selection goes back there
+    onKey: null,
+    info: null, // simklBrowse.meta(), read again at each draw
+    drawn: {}, // each row of buttons as last written: only a row that changed is written again
+    bodyHtml: null,
+    tailHtml: null,
+    busy: null, // the poster whose address is being looked up
+    opening: 0,
+    sayTimer: 0,
+    tabs: new Set(), // the "Simkl" tab in each of Stremio's top bars
+    screens: null, // the element Stremio's screens sit in, one on top of the other
+    seen: new WeakMap(), // a screen → { root, nav, at }
+    looked: -1e9,
+    FRESH: 10 * 60e3, // the viewer's own lists are read again after this long, Simkl's after three hours
+    OVER: ".dxe-modal, .dxe-who, .dxe-theatre, .dxe-report, .dxtv-modal",
+    NEEDS: {
+      signin: "Connect Simkl to see your lists.",
+      v2: "Custom lists need Simkl's newer sign-in. Reconnect Simkl to see them.",
+      premium: "Simkl only shares custom lists with PRO and VIP accounts.",
+    },
+    // What is picked (each tab keeps its own list, sort and year) and what is on screen. Kept while
+    // dx.bi runs, so the page opens again as it was left.
+    state: {
+      tab: "discover",
+      type: "tv",
+      kind: "all", // Custom Lists: which lists show
+      list: { discover: "", genres: "", mine: "", custom: "" },
+      sort: { discover: "", genres: "", mine: "", custom: "" },
+      year: { discover: "", genres: "", mine: "", custom: "" },
+      listName: "",
+      genres: {}, // a type → its genres, once read
+      lists: null, // the custom lists last read…
+      listsFor: "", // …for which kind and account…
+      listsAt: 0, // …and when
+      items: [],
+      page: 0,
+      more: false,
+      total: 0,
+      note: "",
+      loading: false,
+      error: null,
+      needs: null,
+      moreError: null,
+      shown: "", // the choices the posters on screen belong to
+      at: 0, // when they were read
+      sig: "", // the viewer and account they were read for
+      scroll: 0,
+      last: -1,
+      resume: false, // closed by opening a title: the page opens again at that poster
+      round: 0,
+    },
+
+    // Whether this viewer and this app get the page at all
+    can() {
+      if (miniPlayer.info || viewers.current().kids) return false;
+      const tv = window.__dxbiTv;
+      // (a TV app from before 2.38.412 couldn't close it with Back; the phone app has its own screen)
+      return !IN_TV || !!(tv && tv.animeUltra && !tv.phone);
+    },
+    allowed() { return this.can() && currentRoute() !== "player"; },
+
+    ensure() {
+      const can = this.can();
+      // (left by Back, a link or a shortcut: the screen goes with the page it was opened over; and
+      // one something else took off the page goes, its key handler with it)
+      if (this.panel && (!can || location.hash !== this.over || !this.panel.isConnected)) this.close({ refocus: false });
+      if (!can) {
+        if (this.tabs.size) {
+          for (const tab of this.tabs) tab.remove();
+          this.tabs.clear();
+        }
+        return;
+      }
+      const route = currentRoute();
+      if (route === "player") return;
+      this.ensureTab();
+      if (route === "discover") this.menuOption();
+    },
+
+    // A "Simkl" tab in Stremio's top bar, after Calendar: a copy of one of its own tabs (so it looks,
+    // sounds and takes the remote as they do) that opens the page instead of going anywhere. Stremio
+    // keeps a bar per screen and draws them again as it likes: each screen's bar is found once and
+    // remembered, and the tab is put back when it has gone.
+    ensureTab() {
+      const now = performance.now();
+      if (!this.screens || !this.screens.isConnected) {
+        // (no screens yet: looked for again every couple of seconds, not at every pass)
+        if (now - this.looked < 2000) return;
+        this.looked = now;
+        this.screens = document.querySelector("#app .routes-container");
+        if (!this.screens) return;
+      }
+      for (const screen of this.screens.children) {
+        let s = this.seen.get(screen);
+        if (!s || s.root !== screen.firstElementChild || (s.nav ? !s.nav.isConnected : now - s.at > 2000)) {
+          s = { root: screen.firstElementChild, nav: screen.querySelector('[class*="main-nav-bars-container"] > nav[class*="vertical-nav-bar"]'), at: now };
+          this.seen.set(screen, s);
+        }
+        const nav = s.nav;
+        if (!nav || nav.querySelector(".dxk-tab")) continue;
+        const like = nav.querySelector('a[href="#/calendar"]') || nav.querySelector('a[class*="nav-tab-button"]:not(.selected)') || nav.querySelector('a[class*="nav-tab-button"]');
+        if (!like) continue;
+        // (a copy carries none of React's handlers)
+        const tab = like.cloneNode(true);
+        for (const c of [...tab.classList]) if (/selected/i.test(c)) tab.classList.remove(c);
+        // (added last: Stremio's own class stays first, which is how keyNav tells a list's items)
+        tab.classList.add("dxk-tab");
+        // (a link like the others, so OK and Enter press it; where it leads is never followed)
+        tab.setAttribute("href", "#/simkl");
+        tab.removeAttribute("id");
+        tab.title = "Simkl";
+        tab.tabIndex = 0;
+        const label = tab.querySelector('[class*="label"]');
+        if (label) label.textContent = "Simkl";
+        // (a narrow window shows the tabs' icons instead of their names)
+        const svg = tab.querySelector("svg");
+        if (svg) {
+          const t = document.createElement("template");
+          t.innerHTML = ICONS.simkl;
+          const icon = t.content.firstElementChild;
+          svg.setAttribute("viewBox", icon.getAttribute("viewBox"));
+          svg.innerHTML = icon.innerHTML;
+          Object.assign(svg.style, { fill: "none", stroke: "currentColor", strokeWidth: "2", strokeLinecap: "round", strokeLinejoin: "round" });
+        }
+        tab.addEventListener("click", (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          this.open({ from: tab });
+        }, true);
+        like.after(tab);
+        this.tabs.add(tab);
+      }
+      for (const tab of this.tabs) if (!tab.isConnected) this.tabs.delete(tab);
+    },
+
+    // The tab of the screen that's showing (the last of Stremio's screens)
+    tabNow() {
+      const screens = this.screens && this.screens.isConnected ? [...this.screens.children].reverse() : [];
+      for (const screen of screens) {
+        const s = this.seen.get(screen);
+        const tab = s && s.nav && s.nav.isConnected && s.nav.querySelector(".dxk-tab");
+        if (tab && tab.getClientRects().length) return tab;
+      }
+      return null;
+    },
+
+    // Discover's first menu, while it's open: "Simkl" under "Anime Ultra"
+    menuOption() {
+      const list = document.querySelector('[class*="discover-container"] [class*="selectable-inputs"] > [class*="multiselect-menu"]:first-child [role="listbox"]');
+      if (!list) return;
+      const ultra = list.querySelector(".dxu-option");
+      const had = list.querySelector(".dxk-option");
+      if (had) {
+        // (Anime Ultra's came in after it: under it again)
+        if (ultra && ultra.previousElementSibling === had) ultra.after(had);
+        return;
+      }
+      const like = list.querySelector('[role="option"]:not(.dxu-option)') || list.querySelector('[role="option"]');
+      const label = like && like.querySelector('[class*="label-"]');
+      const o = document.createElement("div");
+      // (Stremio's look, without the mark of the option that's chosen, which is usually the first)
+      o.className = `${like ? [...like.classList].filter((c) => !/^(undefined|dxu-option)$|selected/i.test(c)).join(" ") : ""} dxk-option`.trim();
+      o.setAttribute("role", "option");
+      o.setAttribute("aria-selected", "false");
+      o.tabIndex = 0;
+      o.innerHTML = `<div class="${label ? esc(label.className) : ""}">Simkl</div>`;
+      const go = (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        // (the menu closes as its own options close it, then the page opens)
+        const toggle = list.parentElement && list.parentElement.querySelector('[aria-haspopup="listbox"]');
+        if (toggle) toggle.click();
+        this.open({ from: toggle });
+      };
+      o.addEventListener("click", go, true);
+      o.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") go(e); }, true);
+      if (ultra) ultra.after(o);
+      else list.append(o);
+    },
+
+    // Home's Simkl rows: See All opens the page on that list. Where the page doesn't open (a kids
+    // profile, the mini window, the player) the link does what it always did.
+    seeAll(link, status) {
+      if (!link || link.dataset.dxk) return;
+      link.dataset.dxk = "1";
+      link.addEventListener("click", (e) => {
+        if (!this.open({ tab: "mine", type: this.rowType(status), list: status, from: link })) return;
+        e.preventDefault();
+        e.stopPropagation();
+      }, true);
+    },
+
+    // (a row on Home mixes shows, anime and films: the page opens on the kind its first title is)
+    rowType(status) {
+      let first = null;
+      try {
+        const kept = simklRows.saved();
+        const row = kept && Array.isArray(kept.rows) ? kept.rows.find((r) => r.key === status) : null;
+        first = row && row.list ? row.list[0] : null;
+      } catch (_) { /* the type that was last picked, then */ }
+      if (!first) return "";
+      if (/^kitsu:/.test(first._id || "")) return "anime";
+      return first.type === "movie" ? "movies" : "tv";
+    },
+
+    style() {
+      if (document.getElementById("dxk-style")) return;
+      const css = document.createElement("style");
+      css.id = "dxk-style";
+      css.textContent = `
+        /* (the room for its scrollbar is kept when there is nothing to scroll: the page doesn't shift
+           sideways each time a list is fetched) */
+        .dxk-panel { position: fixed; inset: 0; z-index: 9000; background: #0b0b0d; color: #fff; overflow-y: auto; scrollbar-gutter: stable; padding: 1.4rem 2.2rem 3rem; font-family: inherit; }
+        .dxk-head { position: sticky; top: -1.4rem; z-index: 2; display: flex; align-items: center; gap: 1.2rem; margin: -1.4rem -2.2rem 0.6rem; padding: 1.2rem 2.2rem 0.9rem; background: linear-gradient(#0b0b0d calc(100% - 0.7rem), rgba(11,11,13,0)); }
+        /* (the dx.bi app's own window buttons sit over the top right corner) */
+        .dx-app .dxk-head { padding-right: calc(2.2rem + var(--dx-window-buttons, 0px)); }
+        .dxk-back { flex: 0 0 auto; display: inline-flex; align-items: center; gap: 0.35rem; padding: 0.6rem 1.2rem 0.6rem 0.9rem; border-radius: 999px; border: 0; background: #fff; color: #000; font-size: 1rem; font-weight: 800; cursor: pointer; }
+        html:not(.dx-tv) .dxk-back:hover { background: #e6e6e6; }
+        .dxk-head h1 { font-size: 2rem; font-weight: 900; margin: 0; flex: 1; }
+        .dxk-head small { display: block; font-size: 0.9rem; font-weight: 400; color: #a4a4ad; margin-top: 0.2rem; }
+        .dxk-row { display: flex; flex-wrap: wrap; gap: 0.5rem; margin: 0.5rem 0; align-items: center; }
+        .dxk-pill { flex: 0 0 auto; padding: 0.45rem 1rem; border-radius: 999px; border: 1px solid rgba(255,255,255,.4); background: transparent; color: #fff; font-family: inherit; font-size: 0.9rem; font-weight: 600; white-space: nowrap; cursor: pointer; scroll-margin: 7.5rem 0 2rem; transition: transform .12s ease-out; }
+        html:not(.dx-tv) .dxk-pill:not(.is-on):hover { background: rgba(255,255,255,.14); }
+        .dxk-pill.is-on { background: #fff; color: #000; border-color: #fff; }
+        .dxk-row[data-row="tab"] .dxk-pill { padding: 0.55rem 1.25rem; font-size: 1rem; font-weight: 800; }
+        .dxk-sep { flex: 0 0 auto; width: 1px; height: 1.4rem; margin: 0 0.5rem; background: rgba(255,255,255,.25); }
+        .dxk-crumb { flex: 0 0 auto; margin-left: 0.6rem; font-size: 1.15rem; font-weight: 800; white-space: nowrap; }
+        .dxk-hint, .dxk-note { color: #a4a4ad; font-size: 0.9rem; }
+        .dxk-note { margin: 0.6rem 0; }
+        .dxk-state { padding: 1rem 0; }
+        .dxk-state .dxk-note { color: #dcdce2; font-size: 1.05rem; }
+        .dxk-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(calc(10.5rem / var(--dx-size, 1)), 1fr)); gap: 1rem; margin-top: 1.2rem; }
+        .dxk-card { position: relative; cursor: pointer; border-radius: 10px; overflow: hidden; background: #1b1b20; aspect-ratio: 2 / 3; transition: transform .12s ease-out, box-shadow .12s ease-out; scroll-margin: 7.5rem 0 2rem; }
+        html:not(.dx-tv) .dxk-card:hover { transform: scale(1.03); }
+        .dxk-card img { width: 100%; height: 100%; object-fit: cover; display: block; }
+        .dxk-name { position: absolute; left: 0; right: 0; bottom: 0; padding: 1.6rem 0.6rem 0.5rem; font-size: 0.85rem; line-height: 1.25; background: linear-gradient(rgba(0,0,0,0), rgba(0,0,0,.92)); }
+        .dxk-name b, .dxk-name small { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+        .dxk-name b { font-weight: 700; }
+        .dxk-name small { margin-top: 0.15rem; font-weight: 400; color: #c9c9d1; font-size: 0.75rem; }
+        .dxk-chips { position: absolute; top: 0.45rem; left: 0.45rem; right: 0.45rem; display: flex; gap: 0.3rem; flex-wrap: wrap; }
+        .dxk-chip { display: inline-flex; align-items: center; gap: 0.3rem; padding: 0.12rem 0.4rem 0.12rem 0.2rem; border-radius: 4px; background: rgba(0,0,0,.75); font-size: 0.75rem; font-weight: 700; }
+        .dxk-chip i { font-style: normal; font-size: 0.62rem; font-weight: 900; padding: 0.1rem 0.25rem; border-radius: 2px; background: #3a3a44; color: #fff; }
+        .dxk-chip[data-l="Simkl"] i { background: #fff; color: #000; }
+        .dxk-chip[data-l="IMDb"] i { background: #f5c518; color: #000; }
+        .dxk-chip[data-l="MAL"] i { background: #2e51a2; }
+        .dxk-chip[data-l="You"] i { background: #1db954; }
+        /* (a poster whose address is being looked up) */
+        .dxk-card.is-busy::after { content: "Opening\\2026"; position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; background: rgba(0,0,0,.66); font-size: 0.9rem; font-weight: 800; }
+        .dxk-lists { display: grid; grid-template-columns: repeat(auto-fill, minmax(21rem, 1fr)); gap: 1rem; margin-top: 1.2rem; }
+        .dxk-lcard { position: relative; cursor: pointer; border-radius: 12px; overflow: hidden; background: #1b1b20; padding: 0.9rem 1rem 1rem; transition: transform .12s ease-out, box-shadow .12s ease-out; scroll-margin: 7.5rem 0 2rem; }
+        html:not(.dx-tv) .dxk-lcard:hover { background: #24242b; }
+        .dxk-lcard b { display: block; overflow: hidden; font-size: 1.05rem; font-weight: 800; white-space: nowrap; text-overflow: ellipsis; }
+        .dxk-lcard small { display: block; margin: 0.15rem 0 0.7rem; color: #a4a4ad; font-size: 0.8rem; }
+        .dxk-strip { display: grid; grid-template-columns: repeat(5, 1fr); gap: 0.4rem; }
+        .dxk-strip span { aspect-ratio: 2 / 3; border-radius: 6px; background: #26262d; overflow: hidden; }
+        .dxk-strip img { width: 100%; height: 100%; object-fit: cover; display: block; }
+        .dxk-toast { position: fixed; left: 50%; bottom: 2.2rem; z-index: 5; transform: translateX(-50%); max-width: calc(100vw - 4rem); padding: 0.8rem 1.2rem; border-radius: 0.6rem; background: #24242b; box-shadow: 0 12px 40px rgba(0,0,0,.5); color: #fff; font-size: 0.95rem; font-weight: 600; }
+        /* The selection (the theme takes every outline away, so it is a ring and a lift, as on Anime
+           Ultra): a poster grows and gets a thick ring; a button turns the accent colour inside a ring
+           that stands clear of it. A button that is only picked (white, no ring) stays plainly
+           different from the one the remote is on. A TV shows it on whatever has the focus; a computer
+           only when the keyboard put it there, so a click leaves no ring behind. */
+        .dx-tv .dxk-panel :is(.dxk-card, .dxk-lcard):focus, .dxk-panel :is(.dxk-card, .dxk-lcard):focus-visible { outline: none; z-index: 3; transform: scale(1.09); box-shadow: 0 0 0 4px var(--dx-focus, #fff), 0 14px 34px rgba(0,0,0,.8); }
+        .dx-tv .dxk-panel .dxk-lcard:focus, .dxk-panel .dxk-lcard:focus-visible { transform: scale(1.03); }
+        .dx-tv .dxk-panel :is(.dxk-pill, .dxk-back):focus, .dxk-panel :is(.dxk-pill, .dxk-back):focus-visible { outline: none; transform: scale(1.1); background: var(--dx-accent, #e50914); color: var(--dxk-ink, #fff); border-color: transparent; box-shadow: 0 0 0 2px #0b0b0d, 0 0 0 5px var(--dx-focus, #fff), 0 6px 18px rgba(0,0,0,.6); }
+        /* (a TV draws the rings alone, without the soft shadow: each step of the remote repaints less) */
+        .dx-tv .dxk-panel :is(.dxk-card, .dxk-lcard):focus { box-shadow: 0 0 0 4px var(--dx-focus, #fff); }
+        .dx-tv .dxk-panel :is(.dxk-pill, .dxk-back):focus { box-shadow: 0 0 0 2px #0b0b0d, 0 0 0 5px var(--dx-focus, #fff); }
+        .dx-tv .dxk-card, .dx-tv .dxk-lcard { transition: transform .1s ease-out; }
+        /* (Stremio hides overflow on everything, "* { overflow: hidden }": these let the ring and lift show) */
+        .dxk-panel :is(.dxk-head, .dxk-top, .dxk-row, .dxk-body, .dxk-state, .dxk-tail, .dxk-grid, .dxk-lists) { overflow: visible; }
+        /* TV: a row of buttons is one line, however many it holds, and slides sideways under the
+           remote (the room around it is for the ring: a box that scrolls one way clips the other) */
+        .dx-tv .dxk-panel .dxk-row { flex-wrap: nowrap; overflow-x: auto; overflow-y: hidden; scrollbar-width: none; padding: 0.55rem 0.9rem; margin: -0.05rem -0.9rem; }
+        .dx-tv .dxk-panel .dxk-row::-webkit-scrollbar { display: none; }
+      `;
+      document.head.append(css);
+    },
+
+    // What the page offers and whose account it is (no request is made for it)
+    meta() {
+      let m = null;
+      try { m = simklBrowse.meta(); } catch (_) { /* an empty page, and its message */ }
+      m = m || {};
+      this.info = {
+        tabs: Array.isArray(m.tabs) ? m.tabs : [],
+        types: Array.isArray(m.types) ? m.types : [],
+        lists: m.lists || {},
+        statuses: m.statuses || {},
+        sorts: m.sorts || {},
+        years: Array.isArray(m.years) ? m.years : [],
+        account: m.account || { connected: false, name: "", plan: "", custom: "signin" },
+      };
+      return this.info;
+    },
+
+    // The viewer and the account the lists on screen belong to
+    sig() {
+      const a = this.info.account;
+      return [viewers.current().id, a.connected ? 1 : 0, a.custom || "", a.name || ""].join("|");
+    },
+
+    // The choices as they stand, each one valid for its tab and type (or the first there is)
+    query() {
+      const s = this.state;
+      const m = this.info || this.meta();
+      const first = (list, id, key = "id") => (list.some((x) => x[key] === id) ? id : list.length ? list[0][key] : "");
+      const tab = first(m.tabs, s.tab) || s.tab;
+      const type = first(m.types, s.type);
+      let list = s.list.custom;
+      if (tab === "discover") list = first(m.lists[type] || [], s.list.discover);
+      else if (tab === "mine") list = first(m.statuses[type] || [], s.list.mine);
+      else if (tab === "genres") list = first(s.genres[type] || [], s.list.genres, "slug");
+      // (Custom Lists: the type picks among the lists; inside one, everything it holds)
+      return {
+        tab,
+        type: tab === "custom" ? (list ? "all" : s.kind) : type,
+        list,
+        sort: first(m.sorts[tab === "genres" ? "discover" : tab] || [], s.sort[tab]),
+        year: first(m.years, s.year[tab]),
+      };
+    },
+
+    // Custom Lists before one is chosen: the lists themselves, as cards
+    lists() {
+      const q = this.query();
+      return q.tab === "custom" && !q.list;
+    },
+
+    // Why this tab can't show anything for this viewer ("signin", "v2", "premium"), known without asking
+    blocked() {
+      const a = this.info.account;
+      const tab = this.query().tab;
+      if (tab === "mine") return a.connected ? null : "signin";
+      if (tab === "custom") return a.custom && a.custom !== "ok" ? a.custom : null;
+      return null;
+    },
+
+    // Whether the selection is shown and steered (a TV always; a computer when its keyboard is in use)
+    steers(el) {
+      return IN_TV || keyNav.on || !!(el && el.matches && el.matches(":focus-visible"));
+    },
+
+    // open("mine"), or open({ tab, type, list, sort, year, from }): false where there is no page
+    // (a kids profile, the player, a TV app too old to close it)
+    open(arg) {
+      const want = typeof arg === "string" ? { tab: arg } : arg && typeof arg === "object" ? arg : {};
+      if (!this.allowed()) return false;
+      const s = this.state;
+      const m = this.meta();
+      // (another viewer, or Simkl connected or gone since: nothing of the last one's is shown)
+      const sig = this.sig();
+      const same = sig === s.sig;
+      if (!same) {
+        s.sig = sig;
+        s.lists = null;
+        // (the custom list the last one was in is theirs: its id and name go too)
+        s.list.custom = "";
+        s.listName = "";
+      }
+      if (want.tab && m.tabs.some((t) => t.id === want.tab)) s.tab = want.tab;
+      if (want.type) {
+        if (s.tab === "custom") s.kind = String(want.type);
+        else s.type = String(want.type);
+      }
+      if (want.list !== undefined && want.list !== null) s.list[s.tab] = String(want.list);
+      if (want.sort) s.sort[s.tab] = String(want.sort);
+      if (want.year !== undefined && want.year !== null) s.year[s.tab] = String(want.year);
+      const own = s.tab === "mine" || s.tab === "custom";
+      const count = this.lists() ? (s.lists || []).length : s.items.length;
+      const keep = same && s.shown === this.shownKey() && !this.blocked() && !s.needs
+        && (s.loading || (count > 0 && Date.now() - s.at < (own ? this.FRESH : 18 * this.FRESH)));
+      if (!keep) this.clear();
+      if (this.panel && this.panel.isConnected) {
+        if (!keep) {
+          this.drawRows();
+          this.load(1);
+        }
+        return true;
+      }
+      // (a panel something else took off the page: its key handler goes with it)
+      if (this.panel) this.close({ refocus: false });
+      if (animeUltra.panel) animeUltra.close();
+      this.style();
+      const p = document.createElement("div");
+      p.className = "dxk-panel";
+      p.setAttribute("role", "dialog");
+      p.setAttribute("aria-label", "Simkl");
+      // (a white accent: dark words on the button the selection is on)
+      p.style.setProperty("--dxk-ink", settings.accent === "white" ? "#000" : "#fff");
+      p.innerHTML = `<div class="dxk-head"><button class="dxk-back" data-act="back" aria-label="Back">‹ Back</button><h1>Simkl<small>What's trending on Simkl, every genre, and your own lists</small></h1></div><div class="dxk-top"></div><div class="dxk-body"></div>`;
+      p.addEventListener("click", (e) => this.onClick(e));
+      // (the remote: OK on a poster or a list opens it; a held OK opens it once, not at every repeat)
+      p.addEventListener("keydown", (e) => {
+        if ((e.key === "Enter" || e.key === " ") && e.target && e.target.matches && e.target.matches(".dxk-card, .dxk-lcard")) {
+          e.preventDefault();
+          if (!e.repeat) this.onClick(e);
+        }
+      });
+      if (!IN_TV) p.addEventListener("focusin", (e) => { if (e.target && e.target.scrollIntoView) e.target.scrollIntoView({ block: "nearest" }); });
+      p.addEventListener("scroll", () => {
+        if (s.more && !s.loading && !s.moreError && p.scrollTop + p.clientHeight > p.scrollHeight - 900) this.load(s.page + 1);
+      }, { passive: true });
+      // Esc, and Backspace (Stremio's own "go back", which would turn the page underneath): one step back.
+      // Tab and Shift+Tab go round the page's own buttons and posters, never to Stremio's under it.
+      this.onKey = (e) => {
+        if (this.panel !== p || !p.isConnected || e.ctrlKey || e.metaKey || e.altKey || this.covered()) return;
+        if (e.key === "Tab") {
+          const all = [...p.querySelectorAll("button, [tabindex='0']")];
+          const i = all.indexOf(document.activeElement);
+          const to = e.shiftKey ? (i <= 0 ? all[all.length - 1] : null) : (i < 0 || i === all.length - 1 ? all[0] : null);
+          if (to) {
+            e.preventDefault();
+            e.stopPropagation();
+            to.focus();
+          }
+          return;
+        }
+        if (e.key !== "Escape" && e.key !== "Backspace") return;
+        if (e.key === "Backspace" && e.target && /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName)) return;
+        e.preventDefault();
+        e.stopPropagation();
+        this.back();
+      };
+      document.addEventListener("keydown", this.onKey, true);
+      const at = document.activeElement;
+      this.from = want.from || (at && at !== document.body ? at : null);
+      this.over = location.hash;
+      this.parts = { head: p.firstElementChild, top: p.children[1], body: p.children[2] };
+      this.drawn = {};
+      this.bodyHtml = null;
+      this.tailHtml = null;
+      document.body.append(p);
+      this.panel = p;
+      // (opened by a click: what was clicked, under the page now, lets go of the selection, so the
+      // keyboard's first arrow finds the page rather than the covered top bar)
+      if (!this.steers(at) && at && at !== document.body && at.blur) at.blur();
+      this.drawRows();
+      let start = null;
+      if (keep) {
+        this.drawBody();
+        // (back from a title: the poster it was opened from, where the page was left)
+        const grid = s.resume && this.grid();
+        if (grid) {
+          p.scrollTop = s.scroll;
+          start = grid.children[s.last] || null;
+        }
+      } else this.load(1);
+      s.resume = false;
+      // (the remote starts on the tab that's picked)
+      const first = () => {
+        if (this.panel !== p || p.contains(document.activeElement) || this.covered()) return;
+        this.focus(start && start.isConnected ? start : this.home());
+      };
+      if (this.steers(at)) {
+        first();
+        setTimeout(first, 0);
+      }
+      return true;
+    },
+
+    // true when it was open (Back on a TV closes it; the selection goes back to what opened it)
+    close(opts) {
+      const p = this.panel;
+      const was = !!(p && p.isConnected);
+      if (p) {
+        const s = this.state;
+        const at = document.activeElement;
+        s.scroll = p.scrollTop;
+        if (at && at.classList.contains("dxk-card") && p.contains(at)) s.last = Number(at.dataset.i);
+        p.remove();
+      }
+      this.panel = null;
+      this.parts = null;
+      this.busy = null;
+      this.opening++;
+      clearTimeout(this.sayTimer);
+      if (this.onKey) document.removeEventListener("keydown", this.onKey, true);
+      this.onKey = null;
+      const from = this.from;
+      this.from = null;
+      if (was && !(opts && opts.refocus === false) && this.steers(null)) {
+        const to = from && from.isConnected && from.getClientRects().length ? from : this.tabNow();
+        if (to) to.focus({ preventScroll: true });
+      }
+      return was;
+    },
+
+    // One step back: out of a custom list to the list of lists, otherwise the page closes.
+    // true when there was something to step out of.
+    back() {
+      if (!this.panel || !this.panel.isConnected) return this.close();
+      const s = this.state;
+      // (a Custom Lists tab that can't show anything shows no list to step out of: Back closes)
+      if (this.query().tab === "custom" && s.list.custom && !this.blocked() && !s.needs) {
+        const id = s.list.custom;
+        const steer = this.steers(document.activeElement);
+        this.pick({ list: "" });
+        // (the selection goes to the list just left, when the lists are still to hand)
+        const grid = steer && this.grid();
+        const n = grid ? (s.lists || []).findIndex((l) => String(l.id) === id) : -1;
+        if (n >= 0 && grid.children[n]) this.focus(grid.children[n]);
+        return true;
+      }
+      return this.close();
+    },
+
+    // What lies over the page (the Simkl sign-in, Who's watching, a trailer): each is put straight on
+    // the page's body, so only that handful of elements is looked at
+    covered() {
+      for (let n = document.body.lastElementChild; n; n = n.previousElementSibling) {
+        if (n !== this.panel && n.matches(this.OVER)) return true;
+      }
+      return false;
+    },
+
+    clear() {
+      const s = this.state;
+      s.items = [];
+      s.page = 0;
+      s.more = false;
+      s.total = 0;
+      s.note = "";
+      s.loading = false;
+      s.error = null;
+      s.needs = null;
+      s.moreError = null;
+      s.shown = "";
+      s.scroll = 0;
+      s.last = -1;
+      s.resume = false;
+      s.round++;
+    },
+
+    shownKey() {
+      const q = this.query();
+      return [q.tab, q.type, q.list, q.sort, q.year].join("|");
+    },
+
+    // A choice made: { tab }, { type }, { list }, { genre }, { sort } or { year }. Everything below
+    // the buttons starts again.
+    pick(change) {
+      const s = this.state;
+      const c = change || {};
+      if (c.tab !== undefined) s.tab = c.tab;
+      if (c.type !== undefined) {
+        if (s.tab === "custom") s.kind = c.type;
+        else s.type = c.type;
+      }
+      if (c.list !== undefined) s.list[s.tab] = c.list;
+      if (c.genre !== undefined) s.list.genres = c.genre;
+      if (c.sort !== undefined) s.sort[s.tab] = c.sort;
+      if (c.year !== undefined) s.year[s.tab] = c.year;
+      // (a poster still being looked up is let go: the choices it was picked from have gone)
+      this.opening++;
+      if (this.busy) {
+        this.busy.classList.remove("is-busy");
+        this.busy = null;
+      }
+      this.clear();
+      if (this.panel && this.panel.scrollTop) this.panel.scrollTop = 0;
+      this.drawRows();
+      this.load(1);
+    },
+
+    async load(next) {
+      const s = this.state;
+      if (s.loading) return;
+      const round = s.round;
+      const block = this.blocked();
+      if (block) {
+        s.needs = block;
+        this.drawRows();
+        this.drawBody();
+        return;
+      }
+      const lists = this.lists();
+      // (another kind's lists, or lists about to be read again, aren't shown meanwhile: their cards
+      // would open other lists than they name)
+      if (lists && !(s.lists && s.lists.length && s.listsFor === `${s.kind}|${s.sig}` && Date.now() - s.listsAt < this.FRESH)) s.lists = null;
+      s.loading = true;
+      s.moreError = null;
+      s.shown = this.shownKey();
+      this.drawBody();
+      let got = null;
+      try {
+        let q = this.query();
+        if (q.tab === "genres" && !s.genres[q.type]) {
+          const g = await simklBrowse.genres(q.type);
+          if (round !== s.round) return;
+          if (g && Array.isArray(g.genres) && g.genres.length) s.genres[q.type] = g.genres;
+          else got = { error: (g && g.error) || "Simkl's genres couldn't be read. Try again in a moment." };
+          this.drawRows();
+          q = this.query();
+        }
+        if (got) { /* said below */ }
+        else if (lists) {
+          const key = `${s.kind}|${s.sig}`;
+          if (s.lists && s.lists.length && s.listsFor === key && Date.now() - s.listsAt < this.FRESH) got = { lists: s.lists, kept: true };
+          else {
+            got = await simklBrowse.customLists(q.type);
+            if (round !== s.round) return;
+            s.listsFor = key;
+            s.listsAt = Date.now();
+          }
+        } else got = await simklBrowse.page({ tab: q.tab, type: q.type, list: q.list, sort: q.sort, year: q.year, page: next });
+      } catch (err) {
+        log("simkl page", err && err.message);
+        got = { error: "Simkl couldn't be reached. Try again in a moment." };
+      }
+      if (round !== s.round) return;
+      got = got || {};
+      s.loading = false;
+      s.needs = got.needs || null;
+      if (lists) {
+        s.lists = Array.isArray(got.lists) ? got.lists : [];
+        s.error = s.lists.length ? null : got.error || null;
+        if (!got.kept) s.at = Date.now();
+      } else {
+        // (Simkl has stopped answering for this viewer: what was on screen goes, the reason shows)
+        if (s.needs) s.items = [];
+        const items = Array.isArray(got.items) ? got.items : [];
+        // (a title twice in a list is shown once; one the viewer has hidden, not at all)
+        const seen = new Set(next === 1 ? [] : s.items.map((x) => x.key));
+        const hidden = new Set(restrict.hidden().map((x) => x.key));
+        const fresh = [];
+        for (const t of items) {
+          if (!t || seen.has(t.key) || (t.id && hidden.has(`${t.type}:${t.id}`))) continue;
+          seen.add(t.key);
+          fresh.push(t);
+        }
+        if (next === 1) {
+          s.items = fresh;
+          s.total = Number(got.total) || 0;
+          s.note = got.note || "";
+          s.at = Date.now();
+        } else if (fresh.length) s.items = s.items.concat(fresh);
+        // (a later page that failed is asked for again by "Try again": the page count stays)
+        const failed = next > 1 && !items.length && !!got.error;
+        if (!failed) s.page = next;
+        s.more = !failed && !!got.more && items.length > 0;
+        s.moreError = failed ? got.error : null;
+        s.error = s.items.length ? null : got.error || null;
+      }
+      s.shown = this.shownKey();
+      // (the buttons too, when they could have changed: the genres have come, or the tab turned out
+      // to need Simkl connected, which a later page can say too)
+      if (next === 1 || s.needs) this.drawRows();
+      this.drawBody();
+      // (a window so big the first posters don't fill it: nothing would ever scroll, so the next
+      // page is fetched now. A TV's screen is always filled, and nothing is measured there.)
+      const p = this.panel;
+      if (!IN_TV && p && s.more && p.scrollHeight <= p.clientHeight + 900) this.load(s.page + 1);
+    },
+
+    // The rows of buttons, top to bottom: [name, what it holds]
+    rows() {
+      const s = this.state;
+      const m = this.info;
+      const q = this.query();
+      const pill = (act, value, label, on) => `<button class="dxk-pill${on ? " is-on" : ""}" data-act="${act}" data-value="${esc(value)}">${esc(label)}</button>`;
+      const pills = (act, list, on, key = "id") => list.map((x) => pill(act, x[key], x.name, x[key] === on)).join("");
+      const out = [["tab", pills("tab", m.tabs, q.tab)]];
+      // (a tab that needs Simkl connected shows that, and none of its buttons)
+      if (s.needs || this.blocked()) return out;
+      const inList = q.tab === "custom" && !!q.list;
+      if (inList) out.push(["list", `<button class="dxk-pill" data-act="lists" data-value="">‹ All lists</button><b class="dxk-crumb">${esc(s.listName)}</b>`]);
+      else if (q.tab === "custom") out.push(["type", pill("type", "all", "All", s.kind === "all") + pills("type", m.types, s.kind)]);
+      else {
+        out.push(["type", pills("type", m.types, q.type)]);
+        if (q.tab === "discover") out.push(["list", pills("list", m.lists[q.type] || [], q.list)]);
+        else if (q.tab === "mine") out.push(["list", pills("list", m.statuses[q.type] || [], q.list)]);
+        else if (s.genres[q.type]) out.push(["genre", pills("genre", s.genres[q.type], q.list, "slug")]);
+        else if (!s.error) out.push(["genre", `<span class="dxk-hint">Loading genres…</span>`]);
+      }
+      if (q.tab !== "custom" || inList) {
+        out.push(["sort", `${pills("sort", m.sorts[q.tab === "genres" ? "discover" : q.tab] || [], q.sort)}<i class="dxk-sep"></i>${pills("year", m.years, q.year)}`]);
+      }
+      return out.filter((r) => r[1]);
+    },
+
+    // Only a row that changed is written again, and the button the selection was on has it back at
+    // once (a pick on a TV leaves the remote on the button that was pressed)
+    drawRows() {
+      const top = this.parts && this.parts.top;
+      if (!top) return;
+      this.meta();
+      const at = document.activeElement;
+      const keep = at && top.contains(at) && this.steers(at) ? { row: at.parentElement.dataset.row, act: at.dataset.act, value: at.dataset.value } : null;
+      const had = new Map([...top.children].map((el) => [el.dataset.row, el]));
+      const drawn = {};
+      let prev = null;
+      for (const [name, html] of this.rows()) {
+        let el = had.get(name);
+        had.delete(name);
+        if (!el) {
+          el = document.createElement("div");
+          el.className = "dxk-row";
+          el.dataset.row = name;
+        }
+        if (this.drawn[name] !== html || !el.isConnected) el.innerHTML = html;
+        drawn[name] = html;
+        if ((prev ? prev.nextElementSibling : top.firstElementChild) !== el) {
+          if (prev) prev.after(el);
+          else top.prepend(el);
+        }
+        prev = el;
+      }
+      for (const el of had.values()) el.remove();
+      this.drawn = drawn;
+      if (!keep || top.contains(document.activeElement)) return;
+      const row = top.querySelector(`.dxk-row[data-row="${keep.row}"]`);
+      const again = row && [...row.querySelectorAll(`.dxk-pill[data-act="${keep.act}"]`)].find((b) => b.dataset.value === keep.value);
+      this.focus(again || this.into(this.pills(top.lastElementChild)) || this.home());
+    },
+
+    // Under the buttons: what the tab needs, a message, or the posters. Posters already drawn stay as
+    // they are (and the remote's selection with them): only the ones that came in are added. Drawing
+    // the whole grid again at each page stalls a TV for longer each time.
+    drawBody() {
+      const body = this.parts && this.parts.body;
+      if (!body) return;
+      const s = this.state;
+      const at = document.activeElement;
+      const held = !!at && body.contains(at) && this.steers(at);
+      const under = held && !!at.closest(".dxk-tail");
+      const lists = this.lists();
+      const all = lists ? s.lists || [] : s.items;
+      const retry = `<div class="dxk-row"><button class="dxk-pill" data-act="retry" data-value="">Try again</button></div>`;
+      if (!all.length) {
+        let html;
+        if (s.needs) html = `<p class="dxk-note">${esc(s.error || this.NEEDS[s.needs] || this.NEEDS.signin)}</p>${s.needs === "premium" ? "" : `<div class="dxk-row"><button class="dxk-pill" data-act="connect" data-value="">Connect Simkl</button></div>`}`;
+        else if (s.loading) html = `<p class="dxk-note">Loading…</p>`;
+        else if (s.error) html = `<p class="dxk-note">${esc(s.error)}</p>${retry}`;
+        else html = `<p class="dxk-note">${lists ? "No custom lists here yet" : "Nothing in this list yet"}</p>`;
+        if (this.bodyHtml !== html) {
+          body.innerHTML = `<div class="dxk-state">${html}</div>`;
+          this.bodyHtml = html;
+        }
+      } else {
+        const cls = lists ? "dxk-lists" : "dxk-grid";
+        // (custom lists read again are drawn afresh: the cards already there may name other lists)
+        const mark = lists ? `${s.round}:${s.listsAt}` : String(s.round);
+        let grid = this.grid();
+        if (!grid || !grid.classList.contains(cls) || grid.dataset.round !== mark || grid.children.length > all.length) {
+          body.innerHTML = `<p class="dxk-note dxk-info" hidden></p><div class="${cls}" data-round="${mark}"></div><div class="dxk-tail"></div>`;
+          this.bodyHtml = null;
+          this.tailHtml = "";
+          grid = body.children[1];
+        }
+        const shown = grid.children.length;
+        if (all.length > shown) grid.insertAdjacentHTML("beforeend", all.slice(shown).map((t, k) => (lists ? this.listCard(t, shown + k) : this.card(t, shown + k))).join(""));
+        const info = body.firstElementChild;
+        const text = lists ? "" : [s.total ? `${s.total.toLocaleString("en-US")} ${s.total === 1 ? "title" : "titles"}` : "", s.note].filter(Boolean).join(" · ");
+        if (info.textContent !== text) info.textContent = text;
+        if (info.hidden !== !text) info.hidden = !text;
+        const tail = s.loading ? `<p class="dxk-note">Loading more…</p>` : s.moreError ? `<p class="dxk-note">${esc(s.moreError)}</p>${retry}` : "";
+        if (this.tailHtml !== tail) {
+          body.lastElementChild.innerHTML = tail;
+          this.tailHtml = tail;
+        }
+      }
+      // (what the selection was on has gone, a "Try again" say: the first thing in its place, the
+      // last poster when it was under the posters, or the buttons above)
+      if (!held || body.contains(document.activeElement)) return;
+      const grid = this.grid();
+      const to = !grid ? this.pills(body)[0] : under ? this.pills(body.lastElementChild)[0] || grid.lastElementChild : grid.firstElementChild;
+      this.focus(to || this.into(this.pills(this.parts.top.lastElementChild)) || this.home());
+    },
+
+    // The posters' (or the custom lists') box, when there is one
+    grid() {
+      const g = this.parts && this.parts.body.children[1];
+      return g && (g.classList.contains("dxk-grid") || g.classList.contains("dxk-lists")) ? g : null;
+    },
+
+    card(t, i) {
+      const chips = settings.ratings ? (Array.isArray(t.scores) ? t.scores.slice(0, 2) : []).concat(t.mine && t.mine.rating ? [{ label: "You", value: t.mine.rating }] : []) : [];
+      const line = [t.year, t.sub].filter(Boolean).join(" · ");
+      return `<div class="dxk-card" data-act="open" data-i="${i}" tabindex="0" role="button" title="${esc(t.name)}">
+          ${t.poster ? `<img src="${esc(t.poster)}" alt="" loading="lazy" decoding="async">` : ""}
+          ${chips.length ? `<div class="dxk-chips">${chips.map((x) => `<span class="dxk-chip" data-l="${esc(x.label)}"><i>${esc(x.label)}</i>${esc(x.value)}</span>`).join("")}</div>` : ""}
+          <div class="dxk-name"><b>${esc(t.name)}</b>${line ? `<small>${esc(line)}</small>` : ""}</div>
+        </div>`;
+    },
+
+    // A custom list: its name, how many titles, what kind, and its first five posters
+    listCard(l, i) {
+      const n = Number(l.count) || 0;
+      const kind = l.kind === "mixed" ? "Mixed" : ((this.info.types.find((x) => x.id === l.kind) || {}).name || "");
+      const posters = Array.isArray(l.posters) ? l.posters : [];
+      return `<div class="dxk-lcard" data-act="openlist" data-i="${i}" tabindex="0" role="button" title="${esc(l.name)}">
+          <b>${esc(l.name)}</b><small>${esc([`${n} ${n === 1 ? "title" : "titles"}`, kind].filter(Boolean).join(" · "))}</small>
+          <div class="dxk-strip">${[0, 1, 2, 3, 4].map((k) => `<span>${posters[k] ? `<img src="${esc(posters[k])}" alt="" loading="lazy" decoding="async">` : ""}</span>`).join("")}</div>
+        </div>`;
+    },
+
+    // A line across the bottom for a few seconds (a title that couldn't be opened)
+    say(text) {
+      const p = this.panel;
+      if (!p) return;
+      let line = p.lastElementChild;
+      if (!line.classList.contains("dxk-toast")) {
+        line = document.createElement("div");
+        line.className = "dxk-toast";
+        line.setAttribute("role", "status");
+        p.append(line);
+      }
+      line.textContent = text;
+      clearTimeout(this.sayTimer);
+      this.sayTimer = setTimeout(() => line.remove(), 5000);
+    },
+
+    pills(box) { return box ? [...box.querySelectorAll(".dxk-pill")] : []; },
+    into(row) { return row.find((n) => n.classList.contains("is-on")) || row[0] || null; },
+    // (where the selection starts: the tab that's picked)
+    home() {
+      const parts = this.parts;
+      return parts ? parts.top.querySelector('.dxk-pill.is-on[data-act="tab"]') || parts.head.querySelector(".dxk-back") : null;
+    },
+
+    // TV: the remote's arrows, in the page's own order. The rows of buttons one above the other
+    // (Back; the tabs; the types; the lists or genres; sort and year; a "Connect Simkl" or "Try
+    // again" when one shows), Down from the last of them into the posters, and the posters a row at
+    // a time, worked out from their place in the list: nothing is measured but where the first row
+    // of posters ends. Up or Down into a row of buttons lands on the one that's picked.
+    // true: the press was taken (or there was nowhere to go: the selection stays put).
+    // false: not the page's to take (a dialog lies over it).
+    nav(e) {
+      const p = this.panel;
+      const dir = keyNav.DIRS[e.key];
+      if (p && !p.isConnected) {
+        // (something else took the page away: it is closed, and the arrows are Anime Ultra's when
+        // that is open)
+        this.close({ refocus: false });
+        return !!animeUltra.panel && animeUltra.nav(e);
+      }
+      if (!p || !dir || this.covered()) return false;
+      const [dx, dy] = dir;
+      const { head, top, body } = this.parts;
+      const at = document.activeElement;
+      if (!at || !p.contains(at)) {
+        // (nothing of the page selected yet: its picked tab)
+        this.focus(this.home());
+        return true;
+      }
+      const grid = this.grid();
+      const cards = grid ? grid.children : [];
+      const n = cards.length;
+      // (under the posters: "Try again" when a later page failed)
+      const tail = grid ? this.pills(body.lastElementChild) : [];
+      const rows = [[head.querySelector(".dxk-back")]].concat([...top.children].map((r) => this.pills(r)));
+      if (!grid) rows.push(this.pills(body));
+      const above = rows.filter((r) => r.length && r[0]);
+      if (!grid || at.parentElement !== grid) {
+        if (tail.includes(at)) {
+          if (dx) this.focus(tail[tail.indexOf(at) + dx]);
+          else if (dy < 0) this.focus(cards[n - 1]);
+          return true;
+        }
+        const ri = above.findIndex((r) => r.includes(at));
+        if (ri < 0) return false;
+        const row = above[ri];
+        if (dx) this.focus(row[row.indexOf(at) + dx]);
+        else if (dy < 0) this.focus(ri > 0 && this.into(above[ri - 1]));
+        else this.focus(ri < above.length - 1 ? this.into(above[ri + 1]) : cards[0]);
+        return true;
+      }
+      let ci = Number(at.dataset.i);
+      if (cards[ci] !== at) ci = Array.prototype.indexOf.call(cards, at);
+      // (how many posters a row holds: the first row's, by where each one starts)
+      let cols = 1;
+      const y = cards[0].offsetTop;
+      while (cols < n && cards[cols].offsetTop === y) cols++;
+      let next = null;
+      if (dx) next = (ci % cols) + dx >= 0 && (ci % cols) + dx < cols ? cards[ci + dx] : null;
+      else if (dy < 0) next = ci - cols >= 0 ? cards[ci - cols] : this.into(above[above.length - 1]);
+      else if (ci + cols < n) next = cards[ci + cols];
+      else if (Math.floor(ci / cols) < Math.floor((n - 1) / cols)) next = cards[n - 1];
+      else next = tail[0];
+      this.focus(next);
+      // (two rows from the end: the next page is fetched before it's reached. The press itself
+      // never waits: at the very end the selection stays put until the posters have come.)
+      const s = this.state;
+      const now = next && next.parentElement === grid ? Number(next.dataset.i) : ci;
+      if (s.more && !s.loading && !s.moreError && now + cols * 2 >= n) this.load(s.page + 1);
+      return true;
+    },
+
+    // Select one thing and bring it into sight: a button above the posters by scrolling back to the
+    // top (and by sliding its row, when the row is longer than the screen), anything else just clear
+    // of the bar at the top or of the bottom edge
+    focus(el) {
+      const p = this.panel;
+      if (!el || !p) return;
+      el.focus({ preventScroll: true });
+      const { head, top } = this.parts;
+      if (!top.contains(el) && !head.contains(el)) {
+        const r = el.getBoundingClientRect();
+        const over = head.getBoundingClientRect().bottom + 18;
+        if (r.top < over) p.scrollTop -= over - r.top;
+        else if (r.bottom > window.innerHeight - 24) p.scrollTop += r.bottom - (window.innerHeight - 24);
+        return;
+      }
+      if (p.scrollTop) p.scrollTop = 0;
+      const row = IN_TV && el.closest(".dxk-row");
+      if (row && row.scrollWidth > row.clientWidth) {
+        const r = el.getBoundingClientRect(), rr = row.getBoundingClientRect();
+        if (r.left < rr.left + 24 || r.right > rr.right - 24) row.scrollLeft += r.left + r.width / 2 - (rr.left + rr.width / 2);
+      }
+    },
+
+    onClick(e) {
+      const el = e.target.closest && e.target.closest("[data-act]");
+      if (!el || !this.panel || !this.panel.contains(el)) return;
+      const act = el.dataset.act;
+      const value = el.dataset.value || "";
+      const s = this.state;
+      const q = this.query();
+      if (act === "back") this.back();
+      else if (act === "tab") { if (value !== q.tab) this.pick({ tab: value }); }
+      else if (act === "type") { if (value !== q.type) this.pick({ type: value }); }
+      else if (act === "list" || act === "genre") { if (value !== q.list) this.pick({ [act]: value }); }
+      else if (act === "sort") { if (value !== q.sort) this.pick({ sort: value }); }
+      else if (act === "year") { if (value !== q.year) this.pick({ year: value }); }
+      else if (act === "lists") this.back();
+      else if (act === "openlist") {
+        const l = (s.lists || [])[Number(el.dataset.i)];
+        if (!l) return;
+        // (the card that was pressed goes: the selection waits on the row above the titles, see drawBody)
+        s.listName = String(l.name || "");
+        this.pick({ list: String(l.id) });
+      } else if (act === "retry") {
+        if (s.items.length) this.load(s.page + 1);
+        else this.pick({});
+      } else if (act === "connect") {
+        // (the Simkl dialog is its own screen: the page steps aside for it)
+        this.close({ refocus: false });
+        simkl.open();
+      } else if (act === "open") this.openTitle(el);
+    },
+
+    // A poster: its address (asked of Simkl when the list didn't have it), then the title's own page
+    async openTitle(el) {
+      const s = this.state;
+      const p = this.panel;
+      const i = Number(el.dataset.i);
+      const t = s.items[i];
+      if (!t || !p) return;
+      const mine = ++this.opening;
+      if (this.busy) this.busy.classList.remove("is-busy");
+      this.busy = el;
+      el.classList.add("is-busy");
+      let got = null;
+      try { got = await simklBrowse.open(t); } catch (_) { /* said below */ }
+      if (mine !== this.opening || this.panel !== p) return;
+      el.classList.remove("is-busy");
+      this.busy = null;
+      if (!got || got.error || !got.id) {
+        this.say((got && got.error) || "This title couldn't be opened. Try again in a moment.");
+        return;
+      }
+      this.close({ refocus: false });
+      s.last = i;
+      s.resume = true;
+      location.hash = `#/detail/${encodeURIComponent(got.type || t.type)}/${encodeURIComponent(got.id)}`;
+    },
+  };
+
   const STEPS = [
     step("updateRoute", () => updateRoute()),
     step("brandTitle", () => brandTitle()),
@@ -10062,6 +11053,7 @@
       step("addonTools", () => addonTools.ensure()),
       step("watchParty", () => watchParty.ensure()),
       step("animeUltra", () => animeUltra.ensure()),
+      step("simklPage", () => simklPage.ensure()),
     ] : [
       step("player", () => player.ensure()),
       step("playerClock", () => playerClock.ensure()),
@@ -10078,6 +11070,7 @@
       step("streamInfo", () => streamInfo.ensure()),
       step("addonTools", () => addonTools.ensure()),
       step("animeUltra", () => animeUltra.ensure()),
+      step("simklPage", () => simklPage.ensure()),
     ]),
     step("communitySync", () => communitySync()),
     step("titleColour", () => { titleColour.ensure().catch(() => { /* next sync */ }); }),
@@ -10114,6 +11107,7 @@
     step("myList.unhideAll", () => myList.unhideAll(), offPlayer),
     step("librarySort", () => librarySort.ensure(), offPlayer),
     step("libraryWatched", () => libraryWatched.ensure(), offPlayer),
+    step("libraryLocal", () => libraryLocal.ensure(), offPlayer),
     step("applyWatchedTitles", () => applyWatchedTitles(), offPlayer),
   ];
 
@@ -10281,7 +11275,7 @@
   const mo = new MutationObserver((records) => {
     for (const r of records) {
       // Ignore changes we made ourselves
-      if (r.target.closest && r.target.closest(".dx-hero, .dx-preview, .dx-row-pages, .dxe-airing, .dxe-upnext, .dxe-playhelp, .dxe-placeholder, .dxe-skip, .dxe-trailer, .dx-wide-art, .dx-player-title, .dx-player-flash, .dx-streambar, .dx-stream-empty, .dx-scrub, .dx-enhance-subs, .dx-player-toast, .dxp-nav-btn, .dxp-player-btn, .dxt-panel, .dx-sub2, .dxl-tools, .dxe-theatre, .dx-scores, .dx-reviews-btn, .dx-hide-btn, .dxe-kids-block, .dxe-toast, .dx-ends, .dx-cal-item, .dxe-report, .dxl-empty, .dxw-settings")) continue;
+      if (r.target.closest && r.target.closest(".dx-hero, .dx-preview, .dx-row-pages, .dxe-airing, .dxe-upnext, .dxe-playhelp, .dxe-placeholder, .dxe-skip, .dxe-trailer, .dx-wide-art, .dx-player-title, .dx-player-flash, .dx-streambar, .dx-stream-empty, .dx-scrub, .dx-enhance-subs, .dx-player-toast, .dxp-nav-btn, .dxp-player-btn, .dxt-panel, .dx-sub2, .dxl-tools, .dxe-theatre, .dx-scores, .dx-reviews-btn, .dx-hide-btn, .dxe-kids-block, .dxe-toast, .dx-ends, .dx-cal-item, .dxe-report, .dxl-empty, .dxl-local, .dxw-settings")) continue;
       scheduleSync();
       // Library's watched filters hide titles in the same frame Stremio draws them (a whole sync
       // later, the wrong titles were on screen for a moment)
@@ -10717,6 +11711,13 @@
   .dxl-select { height: 2.3rem; border-radius: 1.15rem; }
   .dxl-off, .dxl-watch-off { display: none !important; }
   .dxl-empty { padding: 3rem var(--dx-gutter, 4%); color: var(--dx-text-2, #a3a3ab); font-size: 1.05rem; }
+  /* Library and Continue Watching signed out of Stremio: the list on this device (see libraryLocal) */
+  .dxl-local { height: 100%; overflow-y: auto; box-sizing: border-box; padding: 1.2rem var(--dx-gutter, 3.5rem) 3rem; }
+  .dxl-local h2 { margin: 0 0 1rem; color: #fff; font: 700 1.45rem Inter, system-ui, sans-serif !important; }
+  .dxl-local h2 small { margin-left: .8rem; color: rgba(255,255,255,.5); font-weight: 500; font-size: .9rem; }
+  .dxl-local-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(10.5rem, 1fr)); gap: 1.2rem .8rem; }
+  .dxl-local-grid > * { width: auto !important; min-width: 0; margin: 0 !important; flex: none; }
+  .dxl-local-none { margin: 0; color: var(--dx-text-2, #a3a3ab); font-size: 1.05rem; }
 
   body.dx-watched-dim:is([data-dx-route="discover"], [data-dx-route="search"], [data-dx-route="board"]) #app [data-dx-watched] { opacity: .38; transition: opacity .2s ease; }
   body.dx-watched-dim:is([data-dx-route="discover"], [data-dx-route="search"], [data-dx-route="board"]) #app [data-dx-watched]:hover, body.dx-watched-dim:is([data-dx-route="discover"], [data-dx-route="search"], [data-dx-route="board"]) #app [data-dx-watched]:focus-visible { opacity: 1; }
@@ -13402,6 +14403,7 @@
             store.set(`playback:${id}`, null);
             store.set(`hidden:${id}`, null);
             store.set(`simkl:${id}`, null); // their Simkl sign-in goes too
+            simklBrowse.reset(id); // (and what was kept of their Simkl lists)
             this.confirming = null;
           } else {
             this.confirming = id;
@@ -15739,6 +16741,73 @@
   };
 
   // ---------------------------------------------------------------------------
+  // A row's See All: opened by dx.bi itself, the same for every kind of row and of press (the
+  // remote's OK, Enter, a click, a tap). It used to be left to whoever made the link: Stremio's own
+  // handlers for its rows, and for My List's copy the browser's rule for links, which a press that
+  // isn't a real key doesn't follow, so nothing happened. Home's Simkl rows are the exception:
+  // simklPage.seeAll gives theirs a handler of its own, which opens the Simkl page, and it's left to it.
+  // ---------------------------------------------------------------------------
+  const seeAll = {
+    LINK: '[class*="see-all-container"]',
+
+    // The See All a press is on, when it's a Home or Search row's: { link, row }
+    of(el) {
+      const link = el instanceof Element ? el.closest(this.LINK) : null;
+      const row = link && link.closest('[class*="meta-row-container"]');
+      return row && isCarouselRow(row) ? { link, row } : null;
+    },
+
+    // Where it leads: an address of Stremio's, or null for a link dx.bi doesn't open itself (one with
+    // a handler of its own, or one that leads nowhere in Stremio)
+    target(link) {
+      if (link.dataset.dxk) return null;
+      const href = link.getAttribute("href") || "";
+      return /^#\/./.test(href) ? href.slice(1) : null;
+    },
+
+    // One line in the log for each See All opened, so a problem report shows what a press did: the
+    // row's name and the kind of page (a catalog's address can hold keys)
+    note(row, page) {
+      const name = ((row.querySelector('[class*="title-container"]') || {}).textContent || "").trim();
+      remember(recent.logs, `see all: ${name.slice(0, 40)} → ${page}`);
+    },
+
+    open(hit) {
+      const to = this.target(hit.link);
+      if (!to) return false;
+      this.note(hit.row, to.split(/[/?]/)[1]);
+      preview.close(true);
+      navigate(to);
+      return true;
+    },
+
+    // OK or Enter with the selection on it (from keyNav.key). true: the press is dealt with
+    key(e) {
+      if (e.key !== "Enter" || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return false;
+      const hit = this.of(e.target);
+      if (!hit) return false;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      // (a held OK repeats: once is enough)
+      if (e.repeat) return true;
+      // (a link with a handler of its own is pressed as a click would press it: its owner opens it, once)
+      if (!this.open(hit)) hit.link.click();
+      return true;
+    },
+
+    // A click or a tap (capture: before Stremio's handler and the link's own)
+    onClick: (e) => {
+      if (e.defaultPrevented || e.button || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
+      const hit = seeAll.of(e.target);
+      if (!hit) return;
+      if (seeAll.open(hit)) {
+        e.preventDefault();
+        e.stopPropagation();
+      } else if (hit.link.dataset.dxk) seeAll.note(hit.row, "the Simkl page");
+    },
+  };
+
+  // ---------------------------------------------------------------------------
   // Because you watched: popular titles sharing genres with the last thing this viewer watched.
   // Cinemeta needs no key, and works out which titles match from public lists, so nothing about
   // the viewer's library leaves the device beyond the id of that one title.
@@ -15934,8 +17003,16 @@
     quota: null, // { remaining, limit, at } from Simkl's own headers
     el: null,
     error: "",
+    line: Promise.resolve(), // the viewer's requests that look at their lists, one after another (inLine)
 
     key() { return viewers.key("simkl"); },
+    // One request after another, whoever asks (Home's rows, the Simkl page): Simkl takes one at a
+    // time per person. Marking what's watched keeps its own order and never waits behind these.
+    inLine(fn) {
+      const p = this.line.then(fn);
+      this.line = p.catch(() => { /* told to whoever asked */ });
+      return p;
+    },
     get() {
       const c = store.get(this.key(), null);
       return c && typeof c === "object" ? c : null;
@@ -16012,6 +17089,7 @@
       this.save({ v: 2, clientId: (c && c.clientId) || "", user: (c && c.user) || null, expired: true });
       simklRows.reset();
       simklScrobble.reset();
+      simklBrowse.reset();
       this.render();
     },
 
@@ -16121,13 +17199,17 @@
       throw new Error("The code expired before it was entered. Try again.");
     },
 
+    // The account's name, id and plan, read again: true when Simkl answered with them
     async whoAmI() {
       try {
         const s = await this.request("/users/settings");
         const c = this.get();
-        if (c && s) this.save({ ...c, user: { name: String((s.user && s.user.name) || ""), id: (s.account && s.account.id) || 0, type: String((s.account && s.account.type) || "") } });
+        if (!c || !s) return false;
+        this.save({ ...c, user: { name: String((s.user && s.user.name) || ""), id: (s.account && s.account.id) || 0, type: String((s.account && s.account.type) || "") } });
+        return true;
       } catch (err) {
         log("simkl: couldn't read the account", err && err.message);
+        return false;
       }
     },
 
@@ -16135,6 +17217,7 @@
       this.save({ v: 2, clientId: this.clientId() });
       simklRows.reset();
       simklScrobble.reset();
+      simklBrowse.reset();
     },
 
     start() {
@@ -16226,7 +17309,9 @@
             ${simklRows.error ? `<div class="dxe-msg is-bad">Lists: ${esc(simklRows.error)}</div>` : ""}
           </div>
           <p class="dxe-note">Which lists show, and whether what you watch is sent to Simkl, is under Settings → ${esc(SETTINGS_SECTION)} → Simkl. Rows refresh when Simkl says something changed (checked every 20 minutes while Home is open, and right after an episode is marked watched).</p>${msg}`;
-        foot.innerHTML = `<button class="dxe-btn" data-act="refresh"${simklRows.loading ? " disabled" : ""}>${simklRows.loading ? "Refreshing…" : "Refresh lists"}</button><span class="dxe-spacer"></span><button class="dxe-btn" data-act="disconnect">Disconnect</button><button class="dxe-btn is-primary" data-act="close">Done</button>`;
+        // (the Simkl page, where this app has it: not a TV app too old to close it with Back)
+        const browse = typeof simklPage !== "undefined" && simklPage.allowed() ? `<button class="dxe-btn" data-act="browse">Browse Simkl</button>` : "";
+        foot.innerHTML = `<button class="dxe-btn" data-act="refresh"${simklRows.loading ? " disabled" : ""}>${simklRows.loading ? "Refreshing…" : "Refresh lists"}</button>${browse}<span class="dxe-spacer"></span><button class="dxe-btn" data-act="disconnect">Disconnect</button><button class="dxe-btn is-primary" data-act="close">Done</button>`;
         return;
       }
       body.innerHTML = `<p class="dxs-p">Simkl needs a free app key of your own. Sign in at <a href="https://simkl.com/settings/developer/" target="_blank" rel="noopener">simkl.com/settings/developer</a>, create a new app (any name, say "dx.bi"; choose a TV, device or command-line type if it asks; if it wants a redirect address, use <code>urn:ietf:wg:oauth:2.0:oob</code>), and paste its <b>Client ID</b> here. It only ever goes to Simkl.</p>
@@ -16237,6 +17322,12 @@
 
     async act(what) {
       if (what === "close") return this.close();
+      if (what === "browse") {
+        // (the dialog goes first: the TV's Back closes the first dialog it finds, and the page is a screen of its own)
+        this.close();
+        simklPage.open();
+        return;
+      }
       if (what === "cancel") {
         if (this.pending) this.pending.cancelled = true;
         this.pending = null;
@@ -16402,7 +17493,11 @@
           }
           el = myList.row([row.name, row.list], looks);
           el.classList.add("dxe-simkl");
-          el.querySelector('[class*="see-all-container"]')?.remove();
+          // See All opens the Simkl page on this list (My Lists, this status). Where there is no page
+          // (a TV app too old to close it) the row has no See All, as before.
+          const all = el.querySelector('[class*="see-all-container"]');
+          if (all && typeof simklPage !== "undefined" && simklPage.can()) simklPage.seeAll(all, row.key);
+          else if (all) all.remove();
           return el;
         });
         for (const el of had.values()) el.remove();
@@ -16447,7 +17542,8 @@
       if (this.loading) return this.loading;
       const sig = this.sig();
       this.loading = (async () => {
-        const act = await simkl.request("/sync/activities");
+        // (in line with the Simkl page's requests: Simkl takes one at a time per person)
+        const act = await simkl.inLine(() => simkl.request("/sync/activities"));
         const all = String((act && act.all) || "");
         const before = this.saved();
         if (before && before.all && before.all === all) {
@@ -16460,7 +17556,7 @@
         }
         const rows = [];
         for (const status of this.wanted()) {
-          const data = await simkl.request(`/sync/all-items/all/${status}?extended=full${status === "watching" ? "&next_watch_info=yes" : ""}`);
+          const data = await simkl.inLine(() => simkl.request(`/sync/all-items/all/${status}?extended=full${status === "watching" ? "&next_watch_info=yes" : ""}`));
           // (TV: a whole list has just been read in one go: the remote gets a turn before it's sorted)
           if (IN_TV) await simklSleep(0);
           const list = await this.items(data || {}, status);
@@ -16793,6 +17889,1247 @@
 
     summary() {
       return { on: this.on(), state: this.state, tracking: !!(this.media && this.media.body), error: this.error || null };
+    },
+  };
+
+  // Simkl browse, the data: what the Simkl page shows, the same on every app (the page on a TV and a
+  // computer, the phone's and the iPad's own screens), sixty titles at a time. Simkl's public lists
+  // (trending, each genre, what airs next, what's new on disc) are files on its data site that need
+  // no key and no sign-in. "My Lists" and the custom lists are the signed-in viewer's own: asked for
+  // only when Simkl says something in them changed, one request at a time, and kept per viewer and
+  // Simkl account. Every method answers with plain data and never throws (the apps call them by
+  // name, as simklBrowse.page and the like), and the sign-in itself is never handed out.
+  const simklBrowse = {
+    PAGE: 60,
+    DATA: "https://data.simkl.in",
+    STORE: "dxbi.simkl.browse", // + ".<viewer id>" (what is known of their account) and ".<viewer id>.<list>"
+    IDS: "dxbi.simkl.ids", // simklIdCache: the ids Simkl gave for a title opened from a list without them
+    HOUR: 3600e3,
+    CHECK: 15 * 60e3, // Simkl asks apps to look for changes no more often than this
+    KEEP: 120, // titles of a public list kept in storage: two pages, there at once after a restart
+    KEEP_LISTS: 12, // public lists kept in storage, the ones opened last
+    KEEP_CHARS: 100000, // one of the viewer's lists longer than this (as text) stays in memory only
+    KEEP_TOTAL: 400000, // and all of a viewer's lists in storage come to no more than this
+    FLOOR: 50, // the votes a title needs to lead "Top rated"
+    CUSTOM_MAX: 2000, // titles read of one custom list (four requests)
+    HIDDEN: ["erotica", "hentai", "video-game-play"], // genres left out, as Simkl's own apps leave them out
+    TABS: [["discover", "Discover"], ["genres", "Genres"], ["mine", "My Lists"], ["custom", "Custom Lists"]],
+    TYPES: [["tv", "TV Shows"], ["anime", "Anime"], ["movies", "Movies"]],
+    LISTS: [["today", "Trending today"], ["week", "Trending this week"], ["month", "Trending this month"], ["airing", "Airing next"], ["premieres", "Premieres"], ["aired", "Last aired"], ["upcoming", "Coming soon"], ["dvd", "New on disc"]],
+    STATUSES: [["watching", "Watching"], ["plantowatch", "Plan to Watch"], ["completed", "Completed"], ["hold", "On Hold"], ["dropped", "Dropped"]],
+    SORTS: {
+      discover: [["popular", "Most watched"], ["rating", "Top rated"], ["rank", "Simkl rank"], ["newest", "Newest"], ["az", "A to Z"]],
+      mine: [["recent", "Last watched"], ["added", "Date added"], ["myrating", "My rating"], ["rating", "Top rated"], ["newest", "Newest"], ["az", "A to Z"]],
+      custom: [["order", "List order"], ["rating", "Top rated"], ["newest", "Newest"], ["az", "A to Z"]],
+    },
+    YEARS: [["", "Any year"], ["2020s", "2020s"], ["2010s", "2010s"], ["2000s", "2000s"], ["1990s", "1990s"], ["older", "Before 1990"]],
+    SPANS: { "2020s": [2020, 2029], "2010s": [2010, 2019], "2000s": [2000, 2009], "1990s": [1990, 1999], older: [1, 1989] },
+    DAYS: ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"],
+    MONTHS: ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"],
+    // (a title's state as Simkl's lists, calendars and custom lists each word it)
+    STATES: { ongoing: "Airing", airing: "Airing", "returning series": "Airing", ended: "Ended", premiere: "New", soon: "Coming soon", planned: "Coming soon", production: "In production", canceled: "Cancelled" },
+    FORMS: { movie: "Movie", ova: "OVA", special: "Special" },
+    SAY: {
+      down: "Simkl isn't answering right now. Try again in a while.",
+      kids: "Simkl is off for kids profiles.",
+      signin: "Connect Simkl to see your lists.",
+      v2: "Custom lists need Simkl's newer sign-in. Reconnect Simkl to see them.",
+      premium: "Simkl only shares custom lists with PRO and VIP accounts.",
+      low: "Simkl's requests for today are nearly used up. Your lists will load again tomorrow.",
+      gone: "Simkl doesn't have that list any more.",
+      closed: "That list is private.",
+      unopened: "This title can't be opened here yet.",
+      again: "Open the list again, then pick the title.",
+    },
+
+    files: new Map(), // Simkl's data files as read: file → { at, made, data }, the last few
+    busy: new Map(), // what is being fetched right now, so two callers share one request
+    tries: new Map(), // file → when it last failed to load
+    served: new Map(), // "simkl:<id>" → the title as last put on a page, for open()
+    view: null, // the list last put in order (pages of it follow one another)
+    mem: null, // what is known of the viewer's own Simkl account (see acct)
+    gen: 0, // goes up whenever what is kept is forgotten: an answer still on its way is then dropped
+    sign: { run: 0, state: "idle", code: "", url: "", error: null }, // the sign-in started from an app's own screen
+
+    // ---- What the page offers
+
+    listFits(type, id) {
+      if (["today", "week", "month"].includes(id)) return true;
+      return type === "movies" ? id === "upcoming" || id === "dvd" : ["airing", "premieres", "aired"].includes(id);
+    },
+    statusFits(type, id) {
+      return type !== "movies" || ["plantowatch", "completed", "dropped"].includes(id);
+    },
+
+    // Tabs, filters and the account's state, without asking Simkl anything
+    meta() {
+      const pairs = (list) => list.map(([id, name]) => ({ id, name }));
+      const lists = {};
+      const statuses = {};
+      for (const [type] of this.TYPES) {
+        lists[type] = pairs(this.LISTS.filter(([id]) => this.listFits(type, id)));
+        statuses[type] = pairs(this.STATUSES.filter(([id]) => this.statusFits(type, id)));
+      }
+      return {
+        tabs: pairs(this.TABS),
+        types: pairs(this.TYPES),
+        lists,
+        statuses,
+        sorts: { discover: pairs(this.SORTS.discover), mine: pairs(this.SORTS.mine), custom: pairs(this.SORTS.custom) },
+        years: pairs(this.YEARS),
+        account: this.account(),
+      };
+    },
+
+    // Who is signed in, as far as a screen needs to know (never the key or the sign-in itself)
+    account() {
+      const out = { connected: false, name: "", plan: "", custom: "signin", hasClientId: false };
+      try {
+        const c = simkl.get() || {};
+        out.hasClientId = !!c.clientId;
+        if (!c.access || viewers.current().kids) return out;
+        out.connected = true;
+        out.name = String((c.user && c.user.name) || "");
+        out.plan = this.plan();
+        out.custom = this.customNeeds() || "ok";
+      } catch (_) { /* dx.bi is still starting: nobody is signed in yet */ }
+      return out;
+    },
+    plan() {
+      const plan = String((simkl.user() || {}).type || "").toLowerCase();
+      return ["free", "pro", "vip"].includes(plan) ? plan : "";
+    },
+    // What stands between the viewer and their custom lists, going by what is already known: not
+    // signed in, a sign-in of Simkl's older kind, or a free account (Simkl shares custom lists
+    // with PRO and VIP only). Null when nothing does. customLists() asks Simkl and knows for sure.
+    customNeeds() {
+      const c = simkl.get();
+      if (!c || !c.access || viewers.current().kids) return "signin";
+      if (c.auth !== 2) return "v2";
+      if (this.plan() === "free" || (this.mem && this.mem.sig === this.sig() && this.mem.premium)) return "premium";
+      return null;
+    },
+
+    // ---- Answers
+
+    result(over) {
+      return { items: [], more: false, total: 0, error: null, needs: null, note: null, ...over };
+    },
+    needing(needs) {
+      return Object.assign(new Error(`needs ${needs}`), { needs });
+    },
+    // What went wrong, as an answer for the screen: what the viewer has to do first (needs), or a
+    // sentence. `own` is for the viewer's own lists, which a lost sign-in explains.
+    trouble(err, own) {
+      if (err && err.needs) return this.result({ needs: err.needs, error: this.SAY[err.needs] || null });
+      const text = String((err && err.message) || err || "");
+      log("simkl browse:", text.slice(0, 120)); // (Simkl's own words for an error: never a title, a key or an address)
+      let connected = false;
+      try { connected = simkl.connected(); } catch (_) { /* not started yet */ }
+      if (own && !connected) return this.result({ needs: "signin", error: this.SAY.signin });
+      if (err && (err.low || err.quota || err.busy)) return this.result({ error: text });
+      if (own && /oauth2_token_required/.test(text)) return this.result({ needs: "v2", error: this.SAY.v2 });
+      if (own && /premium_only/.test(text)) return this.result({ needs: "premium", error: this.SAY.premium });
+      if (own && /private_list|private_profile|no_access/.test(text)) return this.result({ error: this.SAY.closed });
+      if (own && /^Simkl 404|url_failed|id_err/.test(text)) return this.result({ error: this.SAY.gone });
+      return this.result({ error: this.SAY.down });
+    },
+
+    // What was asked for, with anything missing or unknown as the first choice there is
+    query(query) {
+      const q = query && typeof query === "object" ? query : {};
+      const text = (v) => (v === undefined || v === null ? "" : String(v));
+      const pick = (list, v) => (list.some(([id]) => id === v) ? v : list[0][0]);
+      const tab = pick(this.TABS, text(q.tab));
+      const type = tab === "custom" && !this.TYPES.some(([id]) => id === q.type) ? "all" : pick(this.TYPES, text(q.type));
+      let list = text(q.list);
+      if (tab === "discover") list = pick(this.LISTS.filter(([id]) => this.listFits(type, id)), list);
+      if (tab === "mine") list = pick(this.STATUSES.filter(([id]) => this.statusFits(type, id)), list);
+      return {
+        tab,
+        type,
+        list,
+        sort: pick(this.SORTS[tab === "genres" ? "discover" : tab], text(q.sort)),
+        year: pick(this.YEARS, text(q.year)),
+        page: Math.min(1000, Math.max(1, Math.floor(Number(q.page)) || 1)),
+        // (not one of the page's filters: a screen's own "refresh" sets it, and Simkl is asked again now)
+        refresh: q.refresh === true,
+      };
+    },
+
+    // One page of a list: { items, more, total, error, needs, note }
+    async page(query) {
+      let own = false;
+      try {
+        const q = this.query(query);
+        own = q.tab === "mine" || q.tab === "custom";
+        if (viewers.current().kids) return this.result({ error: this.SAY.kids, needs: own ? "signin" : null });
+        if (q.tab === "mine") return await this.minePage(q);
+        if (q.tab === "custom") return await this.customPage(q);
+        return await this.publicPage(q);
+      } catch (err) {
+        return this.trouble(err, own);
+      }
+    },
+
+    // ---- Simkl's public lists: files on its data site
+
+    // A data file's address. Nothing but the address goes with it: the data site turns away a
+    // request that carries a key or a sign-in in its headers, and wants neither.
+    fileUrl(file) {
+      const key = simkl.clientId();
+      return `${this.DATA}/${file}?${key ? `client_id=${encodeURIComponent(key)}&` : ""}app-name=${SIMKL_APP}&app-version=${encodeURIComponent(PLUGIN_VERSION)}`;
+    },
+
+    // One data file read whole, { at, made, data }: asked for once however many are waiting for it
+    fetchFile(file, make) {
+      if (this.busy.has(file)) return this.busy.get(file);
+      const job = (async () => {
+        const r = await fetch(this.fileUrl(file), { signal: AbortSignal.timeout(20000) });
+        // (an address Simkl doesn't have answers with a web page: none of it is read)
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        const json = await r.json();
+        // (TV: a file of five hundred titles has just been read in one go: the remote gets a turn)
+        if (IN_TV) await simklSleep(0);
+        const made = Date.parse((r.headers && r.headers.get && r.headers.get("Last-Modified")) || "") || 0;
+        const entry = { at: Date.now(), made, data: make(json) };
+        this.files.delete(file);
+        this.files.set(file, entry);
+        if (this.files.size > 8) this.files.delete(this.files.keys().next().value);
+        return entry;
+      })().finally(() => { this.busy.delete(file); });
+      this.busy.set(file, job);
+      return job;
+    },
+
+    // Simkl writes a date three ways (12/31/2026 in its lists, 2026-12-31 and 2026-12-31T05:00:00Z
+    // in its calendars): as a moment, or 0
+    when(v) {
+      const text = String(v || "");
+      const us = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec(text);
+      const t = us ? Date.UTC(Number(us[3]), Number(us[1]) - 1, Number(us[2])) : Date.parse(text);
+      return t > -3.2e12 && t < 4.2e12 ? t : 0;
+    },
+
+    // One of Simkl's titles as the little that is kept of it: s its Simkl id, n name, p poster,
+    // y year, d release date, k rank, r and v Simkl's score and votes, x IMDb's or MyAnimeList's
+    // score, i u m the IMDb, Kitsu and MyAnimeList ids that can open it, a the kind of anime,
+    // st its state, e episodes, rt running time, dv the day it came out on disc. Only what is there.
+    slim(e, kind, id) {
+      if (!e || typeof e !== "object") return null;
+      const ids = e.ids && typeof e.ids === "object" ? e.ids : {};
+      const s = Math.round(Number(ids.simkl_id || ids.simkl || id)) || 0;
+      const n = typeof e.title === "string" ? e.title.trim().slice(0, 160) : "";
+      if (!(s > 0) || !n) return null;
+      const num = (v) => { const x = Number(v); return isFinite(x) && x > 0 ? x : 0; };
+      const digits = (v) => (/^\d{1,10}$/.test(String(v || "")) ? String(v) : "");
+      const row = { s, n };
+      if (typeof e.poster === "string" && /^[\w/-]{3,60}$/.test(e.poster)) row.p = e.poster;
+      const d = this.when(e.release_date);
+      if (d) row.d = d;
+      const y = Math.round(num(e.year)) || (d ? new Date(d).getUTCFullYear() : 0);
+      if (y > 1870 && y < 2100) row.y = y;
+      if (num(e.rank)) row.k = Math.round(num(e.rank));
+      const scores = e.ratings && typeof e.ratings === "object" ? e.ratings : {};
+      const outside = (kind === "anime" ? scores.mal : scores.imdb) || {};
+      if (num(scores.simkl && scores.simkl.rating)) {
+        row.r = num(scores.simkl.rating);
+        row.v = num(scores.simkl.votes);
+      }
+      if (num(outside.rating)) row.x = num(outside.rating);
+      if (isImdb(ids.imdb)) row.i = ids.imdb;
+      if (digits(ids.kitsu)) row.u = digits(ids.kitsu);
+      if (digits(ids.mal)) row.m = digits(ids.mal);
+      if (kind === "anime" && typeof e.anime_type === "string") row.a = e.anime_type.toLowerCase().slice(0, 12);
+      if (typeof e.status === "string") row.st = e.status.toLowerCase().slice(0, 20);
+      if (kind !== "movies" && num(e.total_episodes)) row.e = Math.round(num(e.total_episodes));
+      if (kind === "movies") {
+        // (a film's length: "1h 46m" in the lists, minutes in a custom list)
+        const mins = typeof e.runtime === "number" ? Math.round(num(e.runtime)) : 0;
+        const rt = mins ? `${mins >= 60 ? `${Math.floor(mins / 60)}h ` : ""}${mins % 60}m` : typeof e.runtime === "string" ? e.runtime.slice(0, 12) : "";
+        if (rt) row.rt = rt;
+        const dv = this.when(e.dvd_date);
+        if (dv) row.dv = dv;
+      }
+      return row;
+    },
+
+    // A trending, genre or disc file: Simkl's list of titles, in its order
+    rows(json, kind) {
+      if (!Array.isArray(json)) throw new Error("not a list");
+      const out = [];
+      const seen = new Set();
+      for (const e of json) {
+        const row = this.slim(e, kind);
+        if (!row || seen.has(row.s)) continue;
+        seen.add(row.s);
+        out.push(row);
+      }
+      return out;
+    },
+
+    // A calendar file: every airing or release of about five weeks, and each title once beside them.
+    // Kept as the titles and, in time order, [Simkl id, when, season (-1: none given), episode].
+    calendar(json, kind) {
+      const meta = json && json.metadata;
+      if (!json || !Array.isArray(json.calendar) || !meta || typeof meta !== "object") throw new Error("not a calendar");
+      const rows = new Map();
+      const entries = [];
+      for (const e of json.calendar) {
+        const s = Math.round(Number(e && e.simkl_id)) || 0;
+        const w = Date.parse((e && e.date) || "");
+        if (!(s > 0) || !w) continue;
+        if (!rows.has(s)) rows.set(s, this.slim(meta[s], kind, s));
+        if (!rows.get(s)) continue;
+        const ep = e.episode && typeof e.episode === "object" ? e.episode : null;
+        const season = ep && ep.season !== undefined && ep.season !== null && isFinite(Number(ep.season)) ? Number(ep.season) : -1;
+        entries.push([s, w, season, ep ? Math.round(Number(ep.episode)) || 0 : 0]);
+      }
+      entries.sort((a, b) => a[1] - b[1]);
+      return { rows, entries };
+    },
+
+    // One list out of a calendar, a title once in each: what airs or comes out next (soonest
+    // first), what aired last (latest first), or the premieres: an episode 1 (not of the specials,
+    // which Simkl files as season 0) or a title Simkl marks as new or coming. First episodes lead
+    // the premieres, those still ahead before those just gone; the new titles' other episodes
+    // follow. Each title carries its moment (w) and, for an episode, its season and number (se, ep).
+    calendarList(cal, list, now) {
+      const pick = new Map();
+      for (const e of cal.entries) {
+        const [s, w, season, episode] = e;
+        const ahead = w >= now;
+        if (list === "aired") { if (!ahead) pick.set(s, e); continue; }
+        if (list !== "premieres") { if (ahead && !pick.has(s)) pick.set(s, e); continue; }
+        const first = episode === 1 && season !== 0;
+        const state = cal.rows.get(s).st;
+        if (!first && state !== "premiere" && state !== "soon") continue;
+        const had = pick.get(s);
+        const hadFirst = !!had && had[3] === 1 && had[2] !== 0;
+        // (an episode 1 before any other; of two alike, the next one to come, else the last one gone)
+        if (!had || (first && !hadFirst) || (first === hadFirst && had[1] < now)) pick.set(s, e);
+      }
+      const chosen = [...pick.values()];
+      // (0 a first episode ahead, 1 one just gone, 2 and 3 the same for any other episode)
+      const place = (e) => (e[3] === 1 && e[2] !== 0 ? 0 : 2) + (e[1] >= now ? 0 : 1);
+      if (list === "aired") chosen.sort((a, b) => b[1] - a[1]);
+      else if (list === "premieres") chosen.sort((a, b) => place(a) - place(b) || (place(a) % 2 ? b[1] - a[1] : a[1] - b[1]));
+      return chosen.map(([s, w, season, episode]) => {
+        const row = { ...cal.rows.get(s), w };
+        if (episode) {
+          row.ep = episode;
+          if (season >= 0) row.se = season;
+        }
+        return row;
+      });
+    },
+
+    // Where a public list comes from: its data file, how long that stands, the name it is kept
+    // under, and which list of a calendar it is
+    source(tab, type, list) {
+      const half = 12 * this.HOUR;
+      if (tab === "genres") return { file: `discover/trending/${type}/genre/${list}_month_500.json`, ttl: half, name: `genre/${type}/${list}`, kind: type };
+      if (list === "dvd") return { file: "discover/dvd/releases_500.json", ttl: half, name: "dvd", kind: "movies" };
+      if (["airing", "premieres", "aired", "upcoming"].includes(list)) return { file: `calendar/v2/${type === "movies" ? "movie_release" : type}.json`, ttl: 5 * this.HOUR, name: `cal/${type}/${list}`, kind: type, calendar: list };
+      return { file: `discover/trending/${type}/${list}_500.json`, ttl: list === "today" ? this.HOUR : half, name: `trend/${type}/${list}`, kind: type };
+    },
+
+    // What storage keeps of public lists is bounded: the first two pages of the lists opened last
+    persist(src, entry) {
+      const save = (name, rows) => {
+        writeCached(`simklBrowse:${name}`, { at: entry.at, made: entry.made, total: rows.length, rows: rows.slice(0, this.KEEP) });
+        const had = readCached("simklBrowse:kept");
+        const names = (Array.isArray(had) ? had : []).filter((n) => n !== name);
+        names.push(name);
+        while (names.length > this.KEEP_LISTS) writeCached(`simklBrowse:${names.shift()}`, null);
+        writeCached("simklBrowse:kept", names);
+      };
+      if (!src.calendar) return save(src.name, entry.data);
+      // (a calendar is one file for several lists: each is kept, as it stands now)
+      for (const list of src.kind === "movies" ? ["upcoming"] : ["airing", "premieres", "aired"]) save(`cal/${src.kind}/${list}`, this.calendarList(entry.data, list, entry.at));
+    },
+
+    // A public list's titles, { rows, total, at, part, stale }. From memory while the file stands;
+    // else from what storage kept of it, when that covers what is asked (`need` titles in Simkl's
+    // order that `shows` lets on a page; a sort or a year filter needs the whole list); else from
+    // Simkl. And when Simkl doesn't answer, whatever older copy there is, marked stale.
+    async publicRows(src, need, refresh, shows) {
+      const now = Date.now();
+      const whole = (entry, stale) => {
+        const rows = src.calendar ? this.calendarList(entry.data, src.calendar, now) : entry.data;
+        return { rows, total: rows.length, at: entry.made || entry.at, mark: entry.at, part: false, stale: !!stale };
+      };
+      let mem = this.files.get(src.file) || null;
+      if (mem && !refresh && now - mem.at < src.ttl) return whole(mem);
+      let part = readCached(`simklBrowse:${src.name}`);
+      if (!part || typeof part !== "object" || !Array.isArray(part.rows)) part = null;
+      const some = (stale) => {
+        // (what was still to come when the list was kept may have aired since)
+        const rows = src.calendar === "airing" || src.calendar === "upcoming" ? part.rows.filter((r) => r.w >= now) : part.rows;
+        const total = Math.max(rows.length, (Number(part.total) || 0) - (part.rows.length - rows.length));
+        return { rows, total, at: part.made || part.at, mark: part.at, part: total > rows.length, stale: !!stale };
+      };
+      if (part && !mem && !refresh && now - part.at < src.ttl) {
+        const got = some();
+        if (!got.part || need <= (shows ? got.rows.filter(shows) : got.rows).length) return got;
+      }
+      // (a file that just failed isn't asked for again at every page while an older copy stands in)
+      if (refresh || !(mem || part) || now - (this.tries.get(src.file) || 0) > 2 * 60e3) {
+        try {
+          mem = await this.fetchFile(src.file, (json) => (src.calendar ? this.calendar(json, src.kind) : this.rows(json, src.kind)));
+          this.tries.delete(src.file);
+          this.persist(src, mem);
+          return whole(mem);
+        } catch (err) {
+          this.tries.set(src.file, now);
+          log("simkl browse: a list of Simkl's didn't load:", String((err && err.message) || err).slice(0, 80));
+          if (!mem && !part) throw err;
+        }
+      }
+      return mem ? whole(mem, true) : some(true);
+    },
+
+    // A type's genres, { genres: [{ slug, name, count }], error }, from Simkl's own index of them
+    // (kept a day; an older copy when Simkl doesn't answer)
+    async genres(type) {
+      try {
+        if (viewers.current().kids) return { genres: [], error: this.SAY.kids };
+        const t = this.TYPES.some(([id]) => id === type) ? type : "tv";
+        const file = `discover/trending/${t}/genre/index.json`;
+        const copy = (list) => list.map((g) => ({ slug: g.slug, name: g.name, count: g.count }));
+        const mem = this.files.get(file);
+        let kept = mem ? { at: mem.at, genres: mem.data } : readCached(`simklBrowse:genres/${t}`);
+        if (!kept || !Array.isArray(kept.genres) || !kept.genres.length) kept = null;
+        // (an index that just failed isn't asked for again at every page of a genre while an older
+        // copy stands in: each try could wait out the whole timeout)
+        const failed = Date.now() - (this.tries.get(file) || 0) < 2 * 60e3;
+        if (kept && (failed || Date.now() - kept.at < 24 * this.HOUR)) return { genres: copy(kept.genres), error: null };
+        try {
+          const entry = await this.fetchFile(file, (json) => this.genreList(json));
+          this.tries.delete(file);
+          writeCached(`simklBrowse:genres/${t}`, { at: entry.at, genres: entry.data });
+          return { genres: copy(entry.data), error: null };
+        } catch (err) {
+          this.tries.set(file, Date.now());
+          log("simkl browse: the genres didn't load:", String((err && err.message) || err).slice(0, 80));
+          return kept ? { genres: copy(kept.genres), error: null } : { genres: [], error: this.SAY.down };
+        }
+      } catch (_) {
+        return { genres: [], error: this.SAY.down };
+      }
+    },
+    genreList(json) {
+      if (!Array.isArray(json)) throw new Error("not a list");
+      const out = [];
+      for (const g of json) {
+        const slug = g && typeof g.slug === "string" ? g.slug : "";
+        const count = Math.round(Number(g && g.count)) || 0;
+        if (!/^[a-z0-9-]{1,40}$/.test(slug) || this.HIDDEN.includes(slug) || count < 1 || out.some((x) => x.slug === slug)) continue;
+        out.push({ slug, name: typeof g.name === "string" && g.name.trim() ? g.name.trim().slice(0, 40) : slug, count });
+      }
+      if (!out.length) throw new Error("no genres");
+      return out;
+    },
+
+    async publicPage(q) {
+      let list = q.list;
+      if (q.tab === "genres") {
+        // (a genre is one of Simkl's index for the type; never one of the hidden ones)
+        const g = await this.genres(q.type);
+        if (g.genres.length) list = (g.genres.find((x) => x.slug === list.toLowerCase() || x.name.toLowerCase() === list.toLowerCase()) || g.genres[0]).slug;
+        else if (!/^[a-z0-9-]{1,40}$/.test(list) || this.HIDDEN.includes(list)) return this.result({ error: g.error || this.SAY.down });
+      }
+      const src = this.source(q.tab, q.type, list);
+      const plain = q.sort === "popular" && !q.year;
+      // Only titles that can open here go on the page: Simkl's calendars have no IMDb id for about a
+      // fifth of the shows and two thirds of the films coming soon, and choosing one did nothing.
+      // They are left out before the list is paged, so the count and "more" stay right.
+      let kitsuType = null;
+      if (src.kind === "anime") {
+        await metadataSource.refresh().catch(() => { /* core still starting: anime opens by IMDb id */ });
+        kitsuType = simklRows.kitsuType();
+      }
+      const shows = (r) => this.openable(r, src.kind, kitsuType);
+      let got;
+      try {
+        got = await this.publicRows(src, plain ? q.page * this.PAGE : Infinity, q.refresh, shows);
+      } catch (_) {
+        return this.result({ error: this.SAY.down });
+      }
+      // (anime known by a MyAnimeList id alone: their Kitsu ids, twenty a request and remembered, so
+      // that those Kitsu can't match are left out too)
+      if (kitsuType) await this.kitsuFor(got.rows.filter((r) => !isImdb(r.i)));
+      const shown = got.rows.filter(shows);
+      const rows = this.arranged(`${src.name}|${got.mark}|${got.rows.length}|${kitsuType || ""}|${shown.length}`, shown, q.sort, q.year);
+      const age = simklRows.ago(got.at);
+      return this.paged(rows, q, {
+        kind: src.kind,
+        list,
+        // (of a list only partly kept, the count is Simkl's, less the titles left out of the part
+        // kept: the rest is read when a page needs it)
+        total: plain && got.part ? Math.max(shown.length, got.total - (got.rows.length - shown.length)) : 0,
+        note: got.stale ? `Simkl isn't answering. This list is from ${age}.` : `Updated ${age}`,
+      });
+    },
+
+    // ---- Order, pages and what a poster says
+
+    // A list in the years and the order asked for. "Top rated" puts the titles enough people
+    // voted on first: three votes of ten don't lead a list.
+    arrange(rows, sort, year) {
+      const span = this.SPANS[year];
+      const out = span ? rows.filter((r) => r.y >= span[0] && r.y <= span[1]) : rows.slice();
+      const led = (r) => (r.r && (r.v || 0) >= this.FLOOR ? 1 : 0);
+      const dated = (r) => (r.d !== undefined ? r.d : r.y ? Date.UTC(r.y, 0, 1) : -1e15);
+      const by = {
+        rating: (a, b) => led(b) - led(a) || (b.r || 0) - (a.r || 0) || (b.x || 0) - (a.x || 0),
+        rank: (a, b) => (a.k || 1e12) - (b.k || 1e12),
+        newest: (a, b) => dated(b) - dated(a),
+        az: (a, b) => a.n.localeCompare(b.n, "en", { sensitivity: "base", numeric: true }),
+        recent: (a, b) => (b.lw || 0) - (a.lw || 0) || (b.ad || 0) - (a.ad || 0),
+        added: (a, b) => (b.ad || 0) - (a.ad || 0),
+        myrating: (a, b) => (b.ur || 0) - (a.ur || 0) || (b.lw || 0) - (a.lw || 0),
+      }[sort];
+      return by ? out.sort(by) : out;
+    },
+    // (the list last put in order is kept a while, so its pages follow one another)
+    arranged(key, rows, sort, year) {
+      const k = `${key}|${sort}|${year}`;
+      const now = Date.now();
+      if (this.view && this.view.key === k && now - this.view.at < 10 * 60e3) return this.view.rows;
+      this.view = { key: k, at: now, rows: this.arrange(rows, sort, year) };
+      return this.view.rows;
+    },
+
+    async paged(rows, q, ctx) {
+      const from = (q.page - 1) * this.PAGE;
+      const slice = rows.slice(from, from + this.PAGE);
+      const total = Math.max(ctx.total || 0, rows.length);
+      const items = await this.items(slice, { ...ctx, sort: q.sort });
+      return this.result({ items, more: slice.length > 0 && from + slice.length < total, total, note: ctx.note || null, error: ctx.error || null });
+    },
+
+    // The titles of a page as the apps draw them. Anime that came without a Kitsu id are looked up
+    // by their MyAnimeList ids twenty at a time (never a request a title), and every title is
+    // remembered for open().
+    async items(rows, ctx) {
+      let kitsuType = null;
+      if (rows.some((r) => (r.kd || ctx.kind) === "anime")) {
+        await metadataSource.refresh().catch(() => { /* core still starting: anime opens by IMDb id */ });
+        kitsuType = simklRows.kitsuType();
+        if (kitsuType) await this.kitsuFor(rows.filter((r) => (r.kd || ctx.kind) === "anime"));
+      }
+      const marks = ctx.status ? null : this.marks();
+      return rows.map((row) => {
+        const kind = row.kd || ctx.kind;
+        const to = this.address(row, kind, kitsuType);
+        const key = `simkl:${row.s}`;
+        this.served.delete(key);
+        // (a title from one of the viewer's own lists, custom lists included, is forgotten with them)
+        this.served.set(key, { kind, row, own: !!(ctx.own || ctx.personal) });
+        if (this.served.size > 3000) this.served.delete(this.served.keys().next().value);
+        return {
+          key,
+          simkl: row.s,
+          kind,
+          type: to ? to.type : this.film(row, kind) ? "movie" : "series",
+          id: to ? to.id : "",
+          name: row.n,
+          poster: row.p ? simklRows.poster(row.p) : row.i ? `https://images.metahub.space/poster/small/${row.i}/img` : "",
+          year: row.y || null,
+          sub: this.sub(row, kind, ctx),
+          scores: this.scores(row, kind),
+          rank: row.k || null,
+          mine: ctx.status ? { status: ctx.status, rating: row.ur || null } : (marks && marks.get(row.s)) || null,
+        };
+      });
+    },
+    async kitsuFor(rows) {
+      const want = [];
+      for (const r of rows) {
+        if (r.u || !r.m) continue;
+        const known = simklIdCache.read(simklRows.KITSU, r.m);
+        if (known) r.u = known;
+        else if (known === undefined) want.push(r);
+      }
+      if (!want.length) return;
+      try {
+        const found = await animeDiscover.kitsuIds(want.map((r) => r.m));
+        for (const r of want) if (found.get(r.m)) r.u = String(found.get(r.m));
+      } catch (_) { /* Kitsu busy: these open by their IMDb ids for now */ }
+    },
+
+    film(row, kind) {
+      return kind === "movies" || (kind === "anime" && row.a === "movie");
+    },
+    // The Stremio title a Simkl title opens as, or null when none of its ids can open it: a film or
+    // a show by its IMDb id; an anime by its Kitsu id when a Kitsu addon is installed (`kitsuType`,
+    // see simklRows.kitsuType), as Anime Ultra's titles open, else by its IMDb id too
+    address(row, kind, kitsuType) {
+      const type = this.film(row, kind) ? "movie" : "series";
+      if (kind === "anime" && kitsuType && row.u) return { type, id: `kitsu:${row.u}` };
+      return isImdb(row.i) ? { type, id: row.i } : null;
+    },
+    // Whether a title of Simkl's public lists can open here at all: by its IMDb id, or (an anime, with
+    // a Kitsu addon) by its Kitsu id, or by a MyAnimeList id Kitsu has a match for. One Kitsu is
+    // known to have none for can't; one not asked about yet (Kitsu didn't answer) still may. There is
+    // no fallback to a TMDB id: the stream addons find nothing for one.
+    openable(row, kind, kitsuType) {
+      if (isImdb(row.i)) return true;
+      if (kind !== "anime" || !kitsuType) return false;
+      if (row.u) return true;
+      return !!row.m && simklIdCache.read(simklRows.KITSU, row.m) !== "" && readCached(`kitsuOfMal:${row.m}`) !== null;
+    },
+
+    // "Fri 4 Dec" (with the year when it isn't this one). An episode airs at a moment, told in the
+    // device's own time; a film's day is a date, the same everywhere (`date`).
+    day(t, date) {
+      const d = new Date(t);
+      const text = date ? `${this.DAYS[d.getUTCDay()]} ${d.getUTCDate()} ${this.MONTHS[d.getUTCMonth()]}` : `${this.DAYS[d.getDay()]} ${d.getDate()} ${this.MONTHS[d.getMonth()]}`;
+      const year = date ? d.getUTCFullYear() : d.getFullYear();
+      return year === new Date().getFullYear() ? text : `${text} ${year}`;
+    },
+    // The line under a poster: "#195" in a list by rank, "Fri 4 Dec · S02E03" in a calendar,
+    // "S01E07 · 9 left" in the viewer's Watching, otherwise the likes of "Ended · 26 eps"
+    sub(row, kind, ctx) {
+      const parts = [];
+      const eps = (n) => `${n} ${n === 1 ? "ep" : "eps"}`;
+      if (ctx.sort === "rank" && row.k) parts.push(`#${row.k}`);
+      if (ctx.own) {
+        if (ctx.sort === "myrating" && row.ur) parts.push(`Rated ${row.ur}/10`);
+        const left = (row.e || 0) - (row.na || 0) - (row.wc || 0);
+        if (kind !== "movies" && (ctx.status === "watching" || ctx.status === "hold")) {
+          if (row.nx) parts.push(row.nx, ...(left > 0 ? [`${left} left`] : []));
+          else if (row.wc) parts.push("Up to date");
+        } else if (kind !== "movies" && row.e) parts.push(eps(row.e));
+        if (ctx.sort === "added" && row.ad) parts.push(`Added ${this.day(row.ad)}`);
+      } else if (row.w) {
+        parts.push(this.day(row.w, kind === "movies"));
+        if (row.ep) parts.push(row.se >= 0 ? `S${String(row.se).padStart(2, "0")}E${String(row.ep).padStart(2, "0")}` : `E${row.ep}`);
+      } else if (ctx.list === "dvd" && row.dv) {
+        parts.push(`On disc ${this.day(row.dv, true)}`);
+      } else {
+        // (a film is out or it isn't: "Ended" says nothing of one)
+        if (this.STATES[row.st] && (kind !== "movies" || ["premiere", "soon", "planned", "production"].includes(row.st))) parts.push(this.STATES[row.st]);
+        if (kind === "anime" && this.FORMS[row.a]) parts.push(this.FORMS[row.a]);
+        if (kind === "movies" ? row.rt : row.e && row.a !== "movie") parts.push(kind === "movies" ? row.rt : eps(row.e));
+      }
+      return parts.join(" · ");
+    },
+    // Simkl's score and IMDb's (MyAnimeList's for an anime): the one more people stand behind first
+    scores(row, kind) {
+      const out = [];
+      if (row.r) out.push({ label: "Simkl", value: row.r.toFixed(1) });
+      if (row.x) out.push({ label: kind === "anime" ? "MAL" : "IMDb", value: row.x.toFixed(1) });
+      if (out.length === 2 && (row.v || 0) < this.FLOOR) out.reverse();
+      return out;
+    },
+    // Each title's place in the viewer's own lists, from the lists already read (nothing is asked for)
+    marks() {
+      if (!simkl.connected()) return null;
+      const m = this.acct();
+      if (!m.marks) {
+        m.marks = new Map();
+        for (const [name, d] of m.lists) {
+          if (d && name.startsWith("mine/")) for (const r of d.rows) m.marks.set(r.s, { status: name.split("/")[2], rating: r.ur || null });
+        }
+      }
+      return m.marks;
+    },
+
+    // ---- The viewer's own account: what is kept of it, and how Simkl is asked
+
+    hash(text) {
+      let h = 2166136261;
+      for (let i = 0; i < text.length; i++) h = Math.imul(h ^ text.charCodeAt(i), 16777619);
+      return (h >>> 0).toString(36);
+    },
+    // Whose lists are kept: the viewer and the Simkl key they were read with (as a fingerprint: the
+    // key itself is written nowhere new). Disconnecting forgets them (see reset).
+    sig() {
+      return `${viewers.current().id}|${this.hash(simkl.clientId())}`;
+    },
+    stored(key) {
+      try {
+        const v = JSON.parse(localStorage.getItem(key) || "null");
+        return v && typeof v === "object" ? v : null;
+      } catch (_) { return null; }
+    },
+    put(key, value) {
+      try {
+        const text = JSON.stringify(value);
+        if (text.length > this.KEEP_CHARS) throw new Error("too long to keep");
+        localStorage.setItem(key, text);
+        return text.length;
+      } catch (_) {
+        // (too long, or storage is full: it stays in memory, and no older copy stays behind)
+        try { localStorage.removeItem(key); } catch (__) { /* ignore */ }
+        return 0;
+      }
+    },
+    // What is known of the viewer's account, in memory: Simkl's last "what changed" answer (act)
+    // and when it was asked, the plan as last read, and their lists as read. Read back from storage
+    // when the viewer (or their key) isn't the one in memory; another key's lists go.
+    acct() {
+      const sig = this.sig();
+      if (this.mem && this.mem.sig === sig) return this.mem;
+      const who = String(viewers.current().id);
+      const m = { sig, who, act: null, checked: 0, perf: 0, asking: null, plan: null, premium: "", names: [], lists: new Map(), marks: null, tried: new Map() };
+      const rec = this.stored(`${this.STORE}.${who}`);
+      if (rec && rec.sig === sig) {
+        m.act = rec.act && typeof rec.act === "object" ? rec.act : null;
+        m.checked = Number(rec.checked) || 0;
+        m.plan = typeof rec.plan === "string" ? rec.plan : null;
+        m.premium = typeof rec.premium === "string" ? rec.premium : "";
+        m.names = (Array.isArray(rec.names) ? rec.names : []).filter((x) => Array.isArray(x)).map((x) => [String(x[0]), Number(x[1]) || 0]);
+      } else if (rec) {
+        this.wipe(who);
+      }
+      this.mem = m;
+      return m;
+    },
+    remember() {
+      const m = this.mem;
+      if (m) this.put(`${this.STORE}.${m.who}`, { sig: m.sig, act: m.act, checked: m.checked, plan: m.plan, premium: m.premium, names: m.names });
+    },
+    // One of the viewer's lists as kept, { at, stamp, rows }: from memory, else from storage
+    kept(name) {
+      const m = this.acct();
+      if (m.lists.has(name)) return m.lists.get(name);
+      let d = m.names.some((x) => x[0] === name) ? this.stored(`${this.STORE}.${m.who}.${name}`) : null;
+      if (d && (d.sig !== m.sig || !Array.isArray(d.rows))) d = null;
+      if (d) m.lists.set(name, d);
+      return d;
+    },
+    keep(name, d) {
+      const m = this.acct();
+      d.sig = m.sig;
+      m.lists.delete(name);
+      m.lists.set(name, d);
+      m.marks = null;
+      // (in memory the lists opened last; in storage those short enough, up to a total, with their
+      // names and sizes, so that every one of them can be found again to be forgotten)
+      if (m.lists.size > 24) m.lists.delete(m.lists.keys().next().value);
+      const size = this.put(`${this.STORE}.${m.who}.${name}`, d);
+      m.names = m.names.filter((x) => x[0] !== name);
+      if (size) m.names.push([name, size]);
+      let total = m.names.reduce((n, x) => n + x[1], 0);
+      while (m.names.length > 1 && (m.names.length > 40 || total > this.KEEP_TOTAL)) {
+        const [old, chars] = m.names.shift();
+        total -= chars;
+        try { localStorage.removeItem(`${this.STORE}.${m.who}.${old}`); } catch (_) { /* ignore */ }
+      }
+      this.remember();
+    },
+    // Everything kept of one viewer's Simkl account leaves storage: the lists its record names, and
+    // the lists every account has, should the record itself be gone
+    wipe(who) {
+      const key = `${this.STORE}.${who}`;
+      const rec = this.stored(key);
+      const names = new Set(["custom/index", ...[...(rec && Array.isArray(rec.names) ? rec.names : []), ...(this.mem && this.mem.who === String(who) ? this.mem.names : [])].map((x) => String(Array.isArray(x) ? x[0] : x))]);
+      for (const [type] of this.TYPES) for (const [status] of this.STATUSES) names.add(`mine/${type}/${status}`);
+      for (const name of names) {
+        try { localStorage.removeItem(`${key}.${name}`); } catch (_) { /* ignore */ }
+      }
+      try { localStorage.removeItem(key); } catch (_) { /* ignore */ }
+    },
+    // Forget what is kept of a viewer's Simkl account (the one watching, unless another is named):
+    // on disconnecting, when Simkl stops taking the sign-in, and when a viewer is deleted
+    reset(who) {
+      try {
+        const current = String(viewers.current().id);
+        const id = who === undefined || who === null ? current : String(who);
+        this.wipe(id);
+        if (id !== current) return;
+        this.mem = null;
+        this.view = null;
+        this.gen++;
+        for (const [key, s] of this.served) if (s.own) this.served.delete(key);
+        if (this.sign.state === "connected") this.sign = { run: this.sign.run, state: "idle", code: "", url: "", error: null };
+      } catch (_) { /* nothing was kept */ }
+    },
+
+    // The day's allowance of requests is nearly gone (fewer than 50 left, by Simkl's own count):
+    // Home's rows and marking what's watched keep the rest. What Simkl last said counts until its
+    // day turns over, at midnight in New York: taken as five in the morning UTC, an hour late in
+    // summer, which only waits a little longer.
+    low() {
+      const q = simkl.quota;
+      const day = (t) => Math.floor((t - 5 * this.HOUR) / (24 * this.HOUR));
+      return !!(q && typeof q.remaining === "number" && isFinite(q.remaining) && q.remaining < 50 && day(q.at) === day(Date.now()));
+    },
+    // One request as the viewer (a path, or a function that makes the request), after the one
+    // before it has come back, this page's or Home's rows' (simkl.inLine): Simkl takes one at a
+    // time per person
+    counted(what) {
+      const run = async () => {
+        if (this.low()) throw Object.assign(new Error(this.SAY.low), { low: true });
+        return typeof what === "function" ? what() : simkl.request(what);
+      };
+      return simkl.inLine(run);
+    },
+    // (a list being read is read once, however many pages of it are asked for meanwhile; never one
+    // read for the account or the viewer before, should they have changed since)
+    once(name, fn) {
+      const key = `own:${this.sig()}:${this.gen}:${name}`;
+      if (this.busy.has(key)) return this.busy.get(key);
+      const job = fn().finally(() => { this.busy.delete(key); });
+      this.busy.set(key, job);
+      return job;
+    },
+    // The answer is still wanted: nothing was forgotten and nobody else is watching since it was asked for
+    still(m, gen) {
+      return this.gen === gen && this.mem === m && m.sig === this.sig();
+    },
+    // Why a list as kept stands in, when that is the day's requests running out: said in `error` as
+    // well as in the note (the screens show `error` only when there are no titles to show)
+    spent(trouble) {
+      return trouble && (trouble.low || trouble.quota) ? String(trouble.message) : null;
+    },
+
+    // Simkl's "what changed, and when" for the viewer: the one small request every look at their
+    // lists starts with. Asked again only after a quarter of an hour, after something was marked
+    // watched from here, or when the viewer asks (never on a timer).
+    activities(force) {
+      const m = this.acct();
+      const gen = this.gen;
+      if (m.asking) return m.asking;
+      if (m.act && !force && !(simklScrobble.sentAt > m.perf) && Date.now() - m.checked < this.CHECK) return Promise.resolve(m.act);
+      m.asking = (async () => {
+        const act = await this.counted("/sync/activities");
+        if (!act || typeof act !== "object" || Array.isArray(act)) throw new Error("Simkl's answer made no sense");
+        if (!this.still(m, gen)) throw new Error("the viewer changed meanwhile");
+        m.act = act;
+        m.checked = Date.now();
+        m.perf = performance.now();
+        this.remember();
+        return act;
+      })().finally(() => { m.asking = null; });
+      return m.asking;
+    },
+    // What the activities say of one of the viewer's lists: when titles last moved in or out of it,
+    // when something last left the library altogether, and when a rating last changed. The list is
+    // read again only when one of the three has moved.
+    stamp(act, type, status) {
+      const b = (act && act[type === "tv" ? "tv_shows" : type]) || {};
+      // (an older Simkl key sees "dropped" as "notinteresting")
+      return [status === "dropped" ? b.dropped || b.notinteresting : b[status], b.removed_from_list, b.rated_at].map((v) => String(v || "")).join("|");
+    },
+
+    // ---- My Lists
+
+    // One of the viewer's lists as Simkl sends it: each title with what is theirs (ur their
+    // rating, lw last watched, ad added, nx the next episode, wc watched, e all and na unaired
+    // episodes). Simkl's "very long ago" (the first second of 1970) counts as no date.
+    ownRows(data, kind, part) {
+      if (data && typeof data === "object" && data.error) throw new Error(`Simkl: ${String(data.error).slice(0, 60)}`);
+      const list = data && typeof data === "object" && Array.isArray(data[part]) ? data[part] : [];
+      const out = [];
+      const seen = new Set();
+      for (const e of list) {
+        const row = this.slim(e && (e.show || e.anime || e.movie), kind);
+        if (!row || seen.has(row.s)) continue;
+        seen.add(row.s);
+        if (kind === "anime" && typeof e.anime_type === "string") row.a = e.anime_type.toLowerCase().slice(0, 12);
+        const ur = Math.round(Number(e.user_rating)) || 0;
+        if (ur >= 1 && ur <= 10) row.ur = ur;
+        const lw = Date.parse(e.last_watched_at || "");
+        if (lw > 86400e3) row.lw = lw;
+        const ad = Date.parse(e.added_to_watchlist_at || "");
+        if (ad > 86400e3) row.ad = ad;
+        if (/^(S\d{1,3})?E\d{1,5}$/i.test(String(e.next_to_watch || ""))) row.nx = String(e.next_to_watch).toUpperCase();
+        for (const [k, field] of [["wc", "watched_episodes_count"], ["e", "total_episodes_count"], ["na", "not_aired_episodes_count"]]) {
+          const n = Math.round(Number(e[field])) || 0;
+          if (n > 0) row[k] = n;
+          else delete row[k];
+        }
+        out.push(row);
+      }
+      return out;
+    },
+
+    // Simkl's and IMDb's scores for the titles of one of the viewer's lists (the lists come without
+    // them): one more request, made only when a list is first sorted by them
+    async rate(name, kept, q) {
+      if (kept.rated || !kept.rows.length) return;
+      const m = this.acct();
+      const gen = this.gen;
+      if (m.tried.get(name) === kept.stamp && !q.refresh) throw new Error("the scores didn't load");
+      m.tried.set(name, kept.stamp);
+      const data = await this.counted(`/ratings/${q.type}?user_watchlist=${q.list}&fields=simkl,ext,rank`);
+      if (!Array.isArray(data)) throw new Error("no scores came back");
+      const by = new Map(data.filter((x) => x && typeof x === "object").map((x) => [Number(x.id), x]));
+      const num = (v) => { const x = Number(v); return isFinite(x) && x > 0 ? x : 0; };
+      for (const row of kept.rows) {
+        const x = by.get(row.s);
+        if (!x) continue;
+        const outside = (q.type === "anime" ? x.mal : x.imdb) || {};
+        if (num(x.simkl && x.simkl.rating)) { row.r = num(x.simkl.rating); row.v = num(x.simkl.votes); }
+        if (num(outside.rating)) row.x = num(outside.rating);
+        if (num(x.rank)) row.k = Math.round(num(x.rank));
+      }
+      kept.rated = Date.now();
+      if (this.still(m, gen)) this.keep(name, kept);
+    },
+
+    async minePage(q) {
+      if (!simkl.connected()) return this.result({ needs: "signin", error: this.SAY.signin });
+      const m = this.acct();
+      const gen = this.gen;
+      const name = `mine/${q.type}/${q.list}`;
+      let kept = this.kept(name);
+      let trouble = null;
+      try {
+        const act = await this.activities(q.refresh);
+        const stamp = this.stamp(act, q.type, q.list);
+        if (!kept || kept.stamp !== stamp) {
+          kept = await this.once(name, async () => {
+            const part = q.type === "tv" ? "shows" : q.type;
+            const data = await this.counted(`/sync/all-items/${part}/${q.list}`);
+            // (TV: a whole list has just been read in one go: the remote gets a turn)
+            if (IN_TV) await simklSleep(0);
+            const d = { at: Date.now(), stamp, rows: this.ownRows(data, q.type, part) };
+            if (this.still(m, gen)) this.keep(name, d);
+            return d;
+          });
+        }
+      } catch (err) {
+        // (Simkl out of reach, or the day's requests nearly gone: the list as last read stands in)
+        if (!kept || !this.still(m, gen) || !simkl.connected()) throw err;
+        trouble = err;
+      }
+      // (one viewer's list is never the answer once another is watching)
+      if (!this.still(m, gen)) throw new Error("the viewer changed meanwhile");
+      let note = trouble ? `${trouble.low || trouble.quota ? trouble.message.replace(/\.$/, "") : "Simkl isn't answering"}. This is your list from ${simklRows.ago(kept.at)}.` : `Updated ${simklRows.ago(Math.max(kept.at, m.checked))}`;
+      if (q.sort === "rating" && !trouble) {
+        try { await this.rate(name, kept, q); } catch (err) {
+          log("simkl browse: no scores for a list:", String((err && err.message) || err).slice(0, 80));
+          note = "Simkl's scores for this list couldn't be read.";
+        }
+      }
+      const rows = this.arranged(`${name}|${kept.at}|${kept.rated || 0}`, kept.rows, q.sort, q.year);
+      return this.paged(rows, q, { kind: q.type, own: true, status: q.list, note, error: this.spent(trouble) });
+    },
+
+    // ---- Custom lists
+
+    // One of the viewer's custom lists as its card shows it (posters as Simkl's paths)
+    listCard(l) {
+      const id = Math.round(Number(l && l.id)) || 0;
+      const name = l && typeof l.name === "string" ? l.name.trim().slice(0, 120) : "";
+      if (!(id > 0) || !name) return null;
+      const posters = (Array.isArray(l.top_items) ? l.top_items : []).map((t) => (t && typeof t.poster === "string" && /^[\w/-]{3,60}$/.test(t.poster) ? t.poster : "")).filter(Boolean).slice(0, 5);
+      return {
+        id: String(id),
+        name,
+        count: Math.max(0, Math.round(Number(l.counts && l.counts.items)) || 0),
+        kind: ["tv", "anime", "movies"].includes(l.media_type) ? l.media_type : "mixed",
+        posters,
+        updated: typeof l.updated_at === "string" ? l.updated_at.slice(0, 40) : "",
+        auto: l.type === "auto",
+      };
+    },
+
+    // Simkl's index of the viewer's custom lists, { kept: { rows }, trouble }: read again when the
+    // activities say a list changed, when the viewer asks (a list made a minute ago is there however
+    // the activities stand), or after a day (a list Simkl fills by itself changes without saying).
+    // Throws what the viewer needs first: a sign-in, the newer kind of sign-in, PRO or VIP.
+    async customIndex(refresh) {
+      const c = simkl.get();
+      if (!c || !c.access) throw this.needing("signin");
+      if (c.auth !== 2) throw this.needing("v2");
+      const m = this.acct();
+      const gen = this.gen;
+      const name = "custom/index";
+      let kept = this.kept(name);
+      try {
+        const act = await this.activities(refresh);
+        const moved = String((act.settings && act.settings.all) || "") || "-";
+        // (a free account may have become PRO or VIP since it signed in: the plan is read again
+        // when Simkl says the account's settings moved, and once to begin with)
+        if (this.plan() !== "pro" && this.plan() !== "vip" && m.plan !== moved) {
+          const read = await this.counted(() => simkl.whoAmI());
+          if (!this.still(m, gen)) throw new Error("the viewer changed meanwhile");
+          // (only an answer counts: a plan that couldn't be read is asked for again next time)
+          if (read) {
+            m.plan = moved;
+            this.remember();
+          }
+        }
+        if (this.plan() === "free") throw this.needing("premium");
+        // (Simkl itself said PRO or VIP only, and nothing about the account has moved since)
+        if (m.premium && m.premium === moved) throw this.needing("premium");
+        const stamp = String((act.custom_lists && act.custom_lists.lists && act.custom_lists.lists.all) || "");
+        if (refresh || !kept || kept.stamp !== stamp || Date.now() - kept.at > 24 * this.HOUR) {
+          kept = await this.once(name, async () => {
+            let user = Number((simkl.user() || {}).id) || 0;
+            if (!user) {
+              await this.counted(() => simkl.whoAmI());
+              user = Number((simkl.user() || {}).id) || 0;
+              if (!user) throw new Error("Simkl didn't say whose lists these are");
+            }
+            const rows = [];
+            for (let page = 1; page <= 2; page++) {
+              const data = await this.counted(`/lists/user/${user}?limit=500&page=${page}`);
+              if (data && data.error === "premium_only") {
+                if (this.still(m, gen)) { m.premium = moved; this.remember(); }
+                throw this.needing("premium");
+              }
+              if (!data || !Array.isArray(data.lists)) throw new Error("Simkl's answer made no sense");
+              for (const l of data.lists) {
+                const card = this.listCard(l);
+                if (card && !rows.some((x) => x.id === card.id)) rows.push(card);
+              }
+              if (!data.lists.length || page >= (Number(data.pagination && data.pagination.total_pages) || 1)) break;
+            }
+            const d = { at: Date.now(), stamp, rows };
+            if (this.still(m, gen)) {
+              m.premium = "";
+              this.keep(name, d);
+            }
+            return d;
+          });
+        }
+      } catch (err) {
+        if ((err && err.needs) || !kept || !this.still(m, gen) || !simkl.connected()) throw err;
+        return { kept, trouble: err };
+      }
+      if (!this.still(m, gen)) throw new Error("the viewer changed meanwhile");
+      return { kept, trouble: null };
+    },
+
+    // The viewer's custom lists: { lists: [{ id, name, count, kind, posters, updated }], error, needs }.
+    // `refresh` true (a screen's own Refresh or Try again): Simkl's index is read again now.
+    async customLists(kind, refresh) {
+      try {
+        if (viewers.current().kids) return { lists: [], error: this.SAY.kids, needs: "signin" };
+        const { kept } = await this.customIndex(refresh === true);
+        const want = this.TYPES.some(([id]) => id === kind) ? kind : "all";
+        const lists = kept.rows.filter((l) => want === "all" || l.kind === want)
+          .map((l) => ({ id: l.id, name: l.name, count: l.count, kind: l.kind, posters: l.posters.map((p) => simklRows.poster(p)), updated: l.updated }));
+        return { lists, error: null, needs: null };
+      } catch (err) {
+        const r = this.trouble(err, true);
+        return { lists: [], error: r.error, needs: r.needs };
+      }
+    },
+
+    // A custom list's titles in its owner's order, five hundred a request, as far as the page
+    // being drawn needs them (all of them for a sort or a year filter) and never past the first
+    // two thousand. `d` is the list as read so far: { at, stamp, made, rows, total, next }, `made`
+    // being the date the list itself gave (Simkl may hand out a copy older than its index says).
+    async customRows(card, d, need) {
+      while (d.next > 0 && d.rows.length < Math.min(need, this.CUSTOM_MAX)) {
+        const data = await this.counted(`/lists/${card.id}?limit=500&page=${d.next}`);
+        if (data && data.error === "premium_only") throw this.needing("premium");
+        if (!data || !Array.isArray(data.items)) throw new Error("Simkl's answer made no sense");
+        if (d.next === 1 && typeof data.updated_at === "string") d.made = data.updated_at.slice(0, 40);
+        // (TV: the remote gets a turn)
+        if (IN_TV) await simklSleep(0);
+        const seen = new Set(d.rows.map((r) => r.s));
+        for (const e of data.items) {
+          const kind = { movie: "movies", movies: "movies", tv: "tv", show: "tv", anime: "anime" }[String(e && e.type)] || (card.kind === "mixed" ? "tv" : card.kind);
+          const row = this.slim(e, kind);
+          if (!row || seen.has(row.s)) continue;
+          seen.add(row.s);
+          row.kd = kind;
+          d.rows.push(row);
+        }
+        const pages = Number(data.pagination && data.pagination.total_pages) || 1;
+        d.total = Math.max(Number(data.pagination && data.pagination.total_items) || 0, d.rows.length);
+        d.next = data.items.length && d.next < pages && d.rows.length < this.CUSTOM_MAX ? d.next + 1 : 0;
+      }
+      return d;
+    },
+
+    async customPage(q) {
+      const index = await this.customIndex(q.refresh);
+      const cards = index.kept.rows;
+      // (the list asked for; one that isn't there is the first of the type's)
+      const card = cards.find((l) => l.id === q.list) || cards.find((l) => q.type === "all" || l.kind === q.type) || cards[0];
+      if (!card) return this.result({});
+      const m = this.acct();
+      const gen = this.gen;
+      const name = `custom/${card.id}`;
+      const plain = q.sort === "order" && !q.year;
+      const old = this.kept(name);
+      // (read again when Simkl's index says the list changed, when the viewer asks, and a list Simkl
+      // fills by itself once a day. A copy older than the index says, as Simkl can serve for a while
+      // after a change, stands for a quarter of an hour, to page through, and is then read again.)
+      const behind = !!old && Date.parse(old.made || "") < Date.parse(card.updated || "");
+      const fresh = old && !q.refresh && old.stamp === card.updated && !(card.auto && Date.now() - old.at > 24 * this.HOUR)
+        && !(behind && Date.now() - old.at > this.CHECK) && !index.trouble ? old : null;
+      let kept = fresh;
+      let trouble = index.trouble;
+      try {
+        if (!trouble) {
+          kept = await this.once(name, async () => {
+            const was = fresh ? fresh.next : -1;
+            const d = await this.customRows(card, fresh || { at: Date.now(), stamp: card.updated, rows: [], total: 0, next: 1 }, plain ? q.page * this.PAGE : Infinity);
+            // (kept again only when more of it was read)
+            if (d.next !== was && this.still(m, gen)) this.keep(name, d);
+            return d;
+          });
+        }
+      } catch (err) {
+        if ((err && err.needs) || !old || !this.still(m, gen) || !simkl.connected()) throw err;
+        trouble = err;
+      }
+      if (!this.still(m, gen)) throw new Error("the viewer changed meanwhile");
+      if (!kept) kept = old;
+      if (!kept) throw trouble;
+      const total = Math.min(kept.total || kept.rows.length, this.CUSTOM_MAX);
+      const rows = this.arranged(`${name}|${kept.at}|${kept.rows.length}`, kept.rows, q.sort, q.year);
+      const note = trouble ? `${trouble.low || trouble.quota ? trouble.message.replace(/\.$/, "") : "Simkl isn't answering"}. This is the list from ${simklRows.ago(kept.at)}.`
+        : kept.total > this.CUSTOM_MAX ? `The first ${this.CUSTOM_MAX} of this list's ${kept.total} titles.` : `Updated ${simklRows.ago(kept.at)}`;
+      // (of a list read only as far as this page, the count is Simkl's)
+      return this.paged(rows, q, { kind: card.kind === "mixed" ? "tv" : card.kind, total: plain && kept.next > 0 ? total : 0, note, error: this.spent(trouble), personal: true });
+    },
+
+    // ---- Opening a title
+
+    // The Stremio title to open for one of a page's items, { type, id } or { error }. The apps hand
+    // the item back as they kept it, with its key, simkl id, kind, type and id, which is enough by
+    // itself: a phone's screen can outlive this page. Its key alone does too while the title is
+    // remembered. A title that came without an id that opens it is looked up at Simkl once (its own
+    // page there lists every id), and what Simkl said is kept: for good, or for a day when it knew none.
+    async open(item) {
+      try {
+        const given = item && typeof item === "object" ? item : {};
+        const key = typeof item === "string" ? item : String(given.key || "");
+        const asked = this.TYPES.some(([id]) => id === given.kind) ? given.kind : "";
+        // (what this page remembers of the title, unless the item says it is of another kind)
+        const had = [this.served.get(key)].find((x) => x && (!asked || x.kind === asked)) || null;
+        // (an id the page already gave opens as it is)
+        if (["series", "movie"].includes(given.type) && /^(tt\d{1,12}|kitsu:\d{1,10})$/.test(String(given.id || ""))) return { type: given.type, id: String(given.id) };
+        const s = Math.round(Number(given.simkl || (/^simkl:(\d{1,10})$/.exec(key) || [])[1])) || 0;
+        const kind = had ? had.kind : asked;
+        if (!(s > 0) || !kind) return { error: this.SAY.again };
+        const row = had ? had.row : { s, n: "" };
+        if (!had && kind === "anime" && given.type === "movie") row.a = "movie";
+        let kitsuType = null;
+        if (kind === "anime") {
+          await metadataSource.refresh().catch(() => { /* core still starting */ });
+          kitsuType = simklRows.kitsuType();
+        }
+        const resolve = async () => {
+          // (an anime known by its MyAnimeList id alone: Kitsu's id for it is one more question)
+          if (kind === "anime" && kitsuType && !row.u && row.m) row.u = await simklRows.kitsuOf(row.m).catch(() => "");
+          return this.address(row, kind, kitsuType);
+        };
+        let to = await resolve();
+        if (to) return to;
+        const name = `${kind}:${s}`;
+        let known = simklIdCache.read(this.IDS, name);
+        if (known === undefined) {
+          if (!simkl.clientId()) return { error: this.SAY.unopened };
+          // (a title's own page needs the key but no sign-in, and isn't counted: a refusal there
+          // must never sign the viewer out, so it doesn't go the way their own requests do)
+          const r = await simkl.call(simkl.url(`/${kind}/${s}`));
+          if (!r.ok) {
+            log("simkl browse: a title's ids didn't load:", r.status);
+            return { error: this.SAY.down };
+          }
+          const d = r.json && typeof r.json === "object" && !Array.isArray(r.json) ? this.slim({ title: "-", ...r.json }, kind, s) : null;
+          known = d && (d.i || d.u || d.m) ? [d.i || "", d.u || "", d.m || "", d.a || ""].join("|") : "";
+          simklIdCache.write(this.IDS, name, known);
+        }
+        const [imdb, kitsu, mal, form] = String(known).split("|");
+        if (isImdb(imdb)) row.i = imdb;
+        if (/^\d{1,10}$/.test(kitsu || "")) row.u = kitsu;
+        if (/^\d{1,10}$/.test(mal || "")) row.m = mal;
+        if (form) row.a = form;
+        to = await resolve();
+        return to || { error: this.SAY.unopened };
+      } catch (err) {
+        log("simkl browse: a title didn't open:", String((err && err.message) || err).slice(0, 80));
+        return { error: this.SAY.down };
+      }
+    },
+
+    // ---- Signing in from an app's own screen
+    // The phone's and the iPad's screens can't hand simkl.connect its callback, so the same sign-in
+    // is started here and its state asked for: nothing of it is done twice, nothing new is kept.
+
+    // Start signing the viewer in: with the key they pasted, or "" for the one already saved.
+    // Answers { code, url } once Simkl has given the code to type (the waiting goes on by itself:
+    // see connecting), or { error }.
+    async connect(clientId) {
+      try {
+        if (viewers.current().kids) return { error: this.SAY.kids };
+        const id = String(clientId || "").trim() || simkl.clientId();
+        if (!id) return { error: "Paste your Simkl client ID first." };
+        // (asked twice for the code already on screen: the same code)
+        if (this.sign.state === "waiting" && simkl.pending && this.sign.code) return { code: this.sign.code, url: this.sign.url };
+        if (simkl.pending) simkl.pending.cancelled = true;
+        simkl.pending = null;
+        simkl.code = null;
+        simkl.error = "";
+        const run = this.sign.run + 1;
+        this.sign = { run, state: "waiting", code: "", url: "", error: null };
+        // (as dx.bi's own Simkl dialog does: the key is kept even if the sign-in is given up. Not
+        // while another sign-in stands, which is only replaced once this one has worked.)
+        const c = simkl.get() || {};
+        if (!c.access && /^[A-Za-z0-9_-]{16,}$/.test(id)) simkl.save({ ...c, v: 2, clientId: id });
+        return await new Promise((done) => {
+          simkl.connect(id, (code) => {
+            if (this.sign.run !== run) return;
+            this.sign.code = String(code.code || "");
+            this.sign.url = String(code.url || "");
+            simkl.code = code;
+            simkl.render();
+            done({ code: this.sign.code, url: this.sign.url });
+          }).then(() => {
+            // (the lists kept from whoever was signed in before aren't this account's)
+            this.reset();
+            if (this.sign.run === run) {
+              this.sign = { run, state: "connected", code: "", url: "", error: null };
+              simkl.code = null;
+              simkl.render();
+              scheduleSync();
+            }
+            done({ code: "", url: "" });
+          }, (err) => {
+            const why = String((err && err.message) || err || "Simkl didn't sign you in");
+            if (this.sign.run === run) {
+              this.sign = why === "cancelled" ? { run, state: "idle", code: "", url: "", error: null } : { run, state: "failed", code: "", url: "", error: why };
+              simkl.code = null;
+              simkl.render();
+            }
+            done({ error: why === "cancelled" ? "The sign-in was cancelled." : why });
+          });
+        });
+      } catch (err) {
+        return { error: String((err && err.message) || err) };
+      }
+    },
+    // Where that sign-in stands: waiting for the code to be typed at Simkl, connected, or failed
+    connecting() {
+      const s = this.sign;
+      return { state: s.state, code: s.code, url: s.url, error: s.error };
+    },
+    cancelConnect() {
+      try {
+        if (this.sign.state === "waiting") {
+          if (simkl.pending) simkl.pending.cancelled = true;
+          simkl.pending = null;
+          simkl.code = null;
+          simkl.render();
+        }
+        if (this.sign.state !== "connected") this.sign = { run: this.sign.run + 1, state: "idle", code: "", url: "", error: null };
+      } catch (_) { /* nothing was going on */ }
+      return { ok: true };
+    },
+    async disconnect() {
+      try {
+        this.cancelConnect();
+        simkl.disconnect();
+        simkl.error = "";
+        simkl.render();
+      } catch (err) {
+        log("simkl browse: disconnecting failed:", String((err && err.message) || err).slice(0, 80));
+      }
+      return { ok: true };
     },
   };
 
@@ -20463,6 +22800,115 @@
     },
   };
 
+  // Signed out of Stremio, its Library and Continue Watching pages say only "Library is only available
+  // for logged in users", though the library this device keeps is loaded all the same (Home's Continue
+  // Watching and My List are made from it, and their See All led to that notice). dx.bi draws the list
+  // in the notice's place, from Stremio's own state for the page, with cards like My List's: the remote
+  // moves in it as in any grid of titles, and OK opens one. Signed in, Stremio draws the page itself.
+  const libraryLocal = {
+    el: null, // the list drawn…
+    wall: null, // …in place of this notice of Stremio's
+    made: "", // what it was drawn from
+    model: null,
+    count: 0,
+    read: "", // the address the list was last read for, and when
+    at: 0,
+    busy: false,
+    more: false, // Stremio has more of the list than it has handed over yet
+    asked: -1, // how long the list was when more was last asked for
+    early: 0,
+
+    // Stremio's model for the page at this address: null on any other page
+    modelOf(route) {
+      return route === "library" ? "library" : route === "continuewatching" ? "continue_watching" : null;
+    },
+
+    ensure() {
+      const model = this.modelOf(currentRoute());
+      // (a title opened from the list: the list stays under it, for Back to come back to)
+      if (!model) return;
+      metadataSource.refresh();
+      if (metadataSource.signedIn !== false) return this.remove();
+      const pages = document.querySelectorAll('#app [class*="library-container"]');
+      const page = pages[pages.length - 1];
+      const wall = page && page.querySelector('[class*="nav-content-container"] > [class*="placeholder-"]');
+      const { getState } = core();
+      if (!wall || !getState || this.busy) return;
+      // (read again for a new address, and now and then while the page is open: the library can change)
+      if (this.el && this.el.isConnected && this.wall === wall && this.read === location.hash && performance.now() - this.at < 5000) return;
+      // (Home stays in the page under this one: its rows give the class names, as for My List)
+      const looks = myList.looks();
+      if (!looks) return;
+      this.busy = true;
+      const hash = location.hash;
+      Promise.resolve(getState(model))
+        .then((state) => {
+          if (location.hash !== hash || !wall.isConnected) return;
+          // (the page has only just asked Stremio for its list: looked at again in a moment, a few times)
+          if (!state || !state.selected) {
+            if (++this.early <= 8) setTimeout(scheduleSync, 600);
+            return;
+          }
+          this.early = 0;
+          this.read = hash;
+          this.at = performance.now();
+          const list = (Array.isArray(state.catalog) ? state.catalog : []).filter((i) => i && i._id && i.type && viewerLibrary.mine(i._id));
+          const more = !!(state.selectable && state.selectable.nextPage);
+          loop.quietly(() => this.draw(wall, model, list, more, looks));
+        })
+        .catch(() => { /* the next pass */ })
+        .finally(() => { this.busy = false; });
+    },
+
+    draw(wall, model, list, more, c) {
+      const made = `${model}${more ? "+" : ""}\n${list.map((i) => myList.made(i)).join("\n")}`;
+      if (this.el && this.el.isConnected && this.wall === wall && made === this.made) return;
+      // (drawn anew, with more titles say: the selection stays on its title, and the list where it was scrolled to)
+      const active = document.activeElement;
+      const same = this.el && this.el.isConnected && this.wall === wall;
+      const was = same && this.el.contains(active) ? active.getAttribute("href") : null;
+      const top = same ? this.el.scrollTop : 0;
+      this.remove();
+      ensureExtrasStyle();
+      const el = document.createElement("div");
+      el.className = "dxl-local";
+      const name = model === "library" ? "My List" : "Continue Watching";
+      el.innerHTML = list.length
+        ? `<h2>${name}<small>${list.length}${more ? "+" : ""} on this device</small></h2><div class="dxl-local-grid">${list.map((i) => myList.card(i, c)).join("")}</div>`
+        : `<h2>${name}</h2><p class="dxl-local-none">Nothing here yet.</p>`;
+      el.addEventListener("scroll", () => this.scrolled(), { passive: true });
+      wall.style.display = "none";
+      wall.before(el);
+      el.scrollTop = top;
+      Object.assign(this, { el, wall, made, model, more, count: list.length });
+      const links = [...el.querySelectorAll("a[href]")];
+      const again = was && links.find((a) => a.getAttribute("href") === was);
+      if (again) again.focus({ preventScroll: true });
+      // TV: the remote starts on the first title (the See All it came from went with Home's page)
+      else if (IN_TV && links.length && (!active || active === document.body)) links[0].focus({ preventScroll: true });
+    },
+
+    // Stremio hands the list over a hundred titles at a time: the next ones are asked for once it has
+    // been scrolled to within a screen of its end
+    scrolled() {
+      const el = this.el;
+      if (!el || !this.more || this.asked === this.count || el.scrollTop + el.clientHeight * 2 < el.scrollHeight) return;
+      const { dispatch } = core();
+      if (!dispatch) return;
+      this.asked = this.count;
+      try { dispatch({ action: "LibraryWithFilters", args: { action: "LoadNextPage" } }, this.model); } catch (_) { return; }
+      // (Stremio draws nothing for it on this page, so no pass would come: the list is read again)
+      for (const ms of [600, 2000]) setTimeout(() => { this.at = 0; scheduleSync(); }, ms);
+    },
+
+    remove() {
+      if (!this.el) return;
+      if (this.wall) this.wall.style.display = "";
+      this.el.remove();
+      Object.assign(this, { el: null, wall: null, made: "", count: 0, asked: -1 });
+    },
+  };
+
   // Watched titles in Discover, Search and Home rows: Stremio marks them itself; CSS does the rest
   function applyWatchedTitles() {
     const mode = settings.watchedTitles;
@@ -20934,6 +23380,7 @@
     document.addEventListener("keydown", onDiscoverPick, true);
     document.addEventListener("click", onStreamDocClick, true);
     document.addEventListener("click", externalDefault.onClick, true);
+    document.addEventListener("click", seeAll.onClick, true);
     document.addEventListener("keydown", onSoundKey, true);
     document.addEventListener("focusin", onSoundFocus, true);
     document.addEventListener("keydown", keyNav.onKey, true);
@@ -22035,13 +24482,18 @@
     whoIsWatching,
     homeLayout,
     simkl,
+    simklBrowse,
+    // The Simkl page (computer and TV): open("mine") or open({ tab, type, list }); close() says whether it was open
+    simklPage: { open: (tab) => simklPage.open(tab), close: () => simklPage.close() },
     episodes,
     calendarFill,
     report,
     // the app's own player: seconds just spent watching (Watch stats)
     statsPlayed: (sec) => stats.played(sec),
-    // TV: Back closes Anime Ultra (true when it was open)
-    closeAnimeUltra: () => animeUltra.close(),
+    // TV: Back closes Anime Ultra or the Simkl page, whichever is open (true when one was). Inside one
+    // of the Simkl page's custom lists it goes back to the list of lists first. dx.bi TV has called
+    // this from tv.back since 2.38.412, so the Simkl page needs no newer TV app.
+    closeAnimeUltra: () => simklPage.back() || animeUltra.close(),
     // dx.bi's phone app: what Home's own rows show, as data for its native screens (read only; the
     // page's rows above are built from the same things)
     phone: {
@@ -22789,15 +25241,17 @@
       homeLayout.letGo();
       playerClock.stop();
       myList.remove();
+      libraryLocal.remove();
       simklRows.remove();
       simklScrobble.stop();
       simkl.close();
+      simklPage.close({ refocus: false });
       airing.remove();
       document.body.classList.remove("dx-upnext");
-      document.querySelectorAll(".dxe-new-ep, .dxe-filler, .dxe-menu-item").forEach((el) => el.remove());
+      document.querySelectorAll(".dxe-new-ep, .dxe-filler, .dxe-menu-item, .dxk-tab, .dxk-option").forEach((el) => el.remove());
       skip.reset();
       addonTools.close();
-      for (const id of ["dx-extras-style", "dx-sub-style", "dx-focus-style", "dx-simkl-style"]) document.getElementById(id)?.remove();
+      for (const id of ["dx-extras-style", "dx-sub-style", "dx-focus-style", "dx-simkl-style", "dxk-style"]) document.getElementById(id)?.remove();
       document.querySelectorAll(".dxe-skip, .dxe-addon-btn, .dx-pip").forEach((el) => el.remove());
       onTitle.disconnect();
       document.removeEventListener("scroll", onScroll, { capture: true });
@@ -22814,6 +25268,7 @@
       document.removeEventListener("keydown", onDiscoverPick, true);
       document.body.classList.remove("dx-discover-picked");
       document.removeEventListener("click", onStreamDocClick, true);
+      document.removeEventListener("click", seeAll.onClick, true);
       document.removeEventListener("keydown", onSoundKey, true);
       document.removeEventListener("focusin", onSoundFocus, true);
       document.removeEventListener("keydown", keyNav.onKey, true);

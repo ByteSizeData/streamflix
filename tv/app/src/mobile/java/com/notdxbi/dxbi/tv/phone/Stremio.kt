@@ -275,6 +275,101 @@ class Stremio(context: Context, val engine: Engine, private val scope: Coroutine
     val animeBrowse = HashMap<String, AnimeBrowse>()
 
     // ---------------------------------------------------------------------------------------------
+    // Simkl: its public lists, every genre, and the viewer's own lists (dx.bi's simklBrowse)
+
+    /**
+     * One of simklBrowse's calls, once the page is up (Home shows from the last launch before that: a
+     * call made then would only time out). Null when the page didn't answer.
+     */
+    private suspend fun simkl(method: String, timeoutMs: Long, vararg args: Any?): Any? {
+        if (withTimeoutOrNull(20_000) { engine.ready.first { it } } == null) return null
+        return try {
+            engine.call("dx", JSONObject().put("method", "simklBrowse.$method").put("args", JSONArray(args.toList())), timeoutMs)
+        } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
+            null
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            // (the screen that asked has gone, or asked for something else: it isn't told anything)
+            throw e
+        } catch (e: Exception) {
+            android.util.Log.w("dxbi", "simklBrowse.$method failed: ${e.message}")
+            null
+        }
+    }
+
+    /** What the Simkl screen offers, and how Simkl stands for this viewer (nothing is asked of Simkl) */
+    suspend fun simklMeta(): SimklMeta? = (simkl("meta", 20_000) as? JSONObject)?.let(SimklMeta::from)
+
+    /** Every genre of a type: "tv", "anime" or "movies" */
+    suspend fun simklGenres(type: String): SimklGenres = SimklGenres.from(simkl("genres", 40_000, type) as? JSONObject)
+
+    /** The viewer's custom lists of a kind: "all", "tv", "anime" or "movies" */
+    // ([refresh]: Simkl is asked again now, past what the page keeps: a list made minutes ago shows)
+    suspend fun simklCustomLists(kind: String, refresh: Boolean = false): SimklLists = SimklLists.from(simkl("customLists", 60_000, kind, refresh) as? JSONObject)
+
+    /**
+     * One page (60 titles) of a list. [tab] "discover", "genres", "mine" or "custom"; [list] is that
+     * tab's own: a list, a genre, a status or a custom list's id. What the page doesn't know falls
+     * back to its first choice. [refresh]: asked of Simkl again now, whatever the page has kept.
+     */
+    suspend fun simklPage(tab: String, type: String, list: String, sort: String, year: String, page: Int, refresh: Boolean = false): SimklPage {
+        val asked = JSONObject().put("tab", tab).put("type", type).put("list", list).put("sort", sort).put("year", year).put("page", page)
+        // (Refresh and Try again: Simkl is asked now, past what the page has kept of the list)
+        if (refresh) asked.put("refresh", true)
+        return SimklPage.from(simkl("page", 60_000, asked) as? JSONObject)
+    }
+
+    /**
+     * Where one of a page's titles opens (the page looks it up on Simkl when the list didn't say). The
+     * page is handed the title as the list gave it, not only its key: a page that has started again
+     * since has forgotten the keys, and can still find it by its Simkl id.
+     */
+    suspend fun simklOpen(item: SimklItem): SimklAddress {
+        val asked = JSONObject().put("key", item.key).put("kind", item.kind).put("type", item.type).put("id", item.id)
+        if (item.simkl > 0) asked.put("simkl", item.simkl)
+        return SimklAddress.from(simkl("open", 40_000, asked) as? JSONObject)
+    }
+
+    /** Starts signing this viewer in to Simkl: the code to type there ([clientId] "" for the one already saved) */
+    suspend fun simklConnect(clientId: String): SimklSignIn = SimklSignIn.started(simkl("connect", 60_000, clientId) as? JSONObject)
+
+    /** Where that sign-in stands (asked about once a second while its sheet is open) */
+    suspend fun simklConnecting(): SimklSignIn? = SimklSignIn.from(simkl("connecting", 8_000) as? JSONObject)
+
+    fun simklCancelConnect() = scope.launch { simkl("cancelConnect", 20_000) }
+
+    suspend fun simklDisconnect() {
+        simkl("disconnect", 30_000)
+    }
+
+    /**
+     * The Simkl screen as it was left (Back from a title comes back to it): a list's pages so far, by
+     * its tab and filters. Like the rest of what's kept here, only the screen touches it.
+     */
+    data class SimklBrowse(val items: List<SimklItem>, val page: Int, val more: Boolean, val total: Int, val note: String?, val at: Long)
+    val simklBrowse = HashMap<String, SimklBrowse>()
+
+    /** (the viewer's own lists change as they watch: asked for again after ten minutes, Simkl's own after an hour) */
+    fun simklKept(key: String): SimklBrowse? = simklBrowse[key]?.takeIf {
+        System.currentTimeMillis() - it.at < if (key.startsWith("mine/") || key.startsWith("custom/")) 10 * 60_000 else 60 * 60_000
+    }
+
+    /** Each type's genres, as last answered */
+    val simklGenresKept = HashMap<String, List<SimklGenre>>()
+
+    /** The viewer's custom lists, by viewer and kind, as last answered (for ten minutes) */
+    data class SimklCards(val lists: List<SimklList>, val at: Long = System.currentTimeMillis())
+    val simklCards = HashMap<String, SimklCards>()
+    fun simklCardsKept(key: String): List<SimklList>? = simklCards[key]?.takeIf { System.currentTimeMillis() - it.at < 10 * 60_000 }?.lists
+
+    var simklMetaKept: SimklMeta? = null
+
+    /** The viewer's own lists as they were: forgotten when Simkl is connected or disconnected */
+    fun simklForgetMine() {
+        simklBrowse.keys.removeAll { it.startsWith("mine/") || it.startsWith("custom/") }
+        simklCards.clear()
+    }
+
+    // ---------------------------------------------------------------------------------------------
     // Details
 
     private fun path(resource: String, type: String, id: String) =
@@ -381,7 +476,12 @@ class Stremio(context: Context, val engine: Engine, private val scope: Coroutine
 
     /** A Discover link (a row's See All: #/discover/<addon>/<type>/<catalog>?genre=…) */
     fun discover(link: String) {
-        val m = Regex("""#/discover/([^/]+)/([^/]+)/([^/?]+)(?:\?(.*))?""").find(link) ?: return
+        val m = Regex("""#/discover/([^/]+)/([^/]+)/([^/?]+)(?:\?(.*))?""").find(link)
+        if (m == null) {
+            // (the link itself isn't logged: it can hold an addon's keys)
+            android.util.Log.w("dxbi", "not a Discover link")
+            return
+        }
         val (base, type, catalog, query) = m.destructured
         val extra = JSONArray()
         query.split('&').filter { it.contains('=') }.forEach { pair ->
@@ -391,9 +491,18 @@ class Stremio(context: Context, val engine: Engine, private val scope: Coroutine
         discover(android.net.Uri.decode(base), android.net.Uri.decode(type), android.net.Uri.decode(catalog), extra)
     }
 
-    fun discover(base: String, type: String, catalog: String, extra: JSONArray = JSONArray()) = scope.launch {
-        val request = JSONObject().put("base", base).put("path", JSONObject().put("resource", "catalog").put("type", type).put("id", catalog).put("extra", extra))
-        ask("load", JSONObject().put("field", "discover").put("model", "CatalogWithFilters").put("args", JSONObject().put("request", request)))
+    private val discoverAsks = java.util.concurrent.atomic.AtomicInteger()
+
+    fun discover(base: String, type: String, catalog: String, extra: JSONArray = JSONArray()): Job {
+        val mine = discoverAsks.incrementAndGet()
+        return scope.launch {
+            // (Home shows last time's rows before the page has started: a See All tapped then waits for
+            // it rather than being lost. Of two asked for while it waited, the last one counts)
+            engine.ready.first { it }
+            if (mine != discoverAsks.get()) return@launch
+            val request = JSONObject().put("base", base).put("path", JSONObject().put("resource", "catalog").put("type", type).put("id", catalog).put("extra", extra))
+            ask("load", JSONObject().put("field", "discover").put("model", "CatalogWithFilters").put("args", JSONObject().put("request", request)))
+        }
     }
 
     /** The same catalog with another genre (null: all) */
@@ -491,9 +600,17 @@ class Stremio(context: Context, val engine: Engine, private val scope: Coroutine
     // ---------------------------------------------------------------------------------------------
     // Library (My List's See All)
 
-    fun loadLibrary(type: String?) = scope.launch {
-        val request = JSONObject().put("type", type ?: JSONObject.NULL).put("sort", "lastwatched")
-        ask("load", JSONObject().put("field", "library").put("model", "LibraryWithFilters").put("args", JSONObject().put("request", request)))
+    private val libraryAsks = java.util.concurrent.atomic.AtomicInteger()
+
+    fun loadLibrary(type: String?): Job {
+        val mine = libraryAsks.incrementAndGet()
+        return scope.launch {
+            // (as a See All: it waits for the page, and the last one asked for counts)
+            engine.ready.first { it }
+            if (mine != libraryAsks.get()) return@launch
+            val request = JSONObject().put("type", type ?: JSONObject.NULL).put("sort", "lastwatched")
+            ask("load", JSONObject().put("field", "library").put("model", "LibraryWithFilters").put("args", JSONObject().put("request", request)))
+        }
     }
 
     fun libraryMore() = scope.launch {

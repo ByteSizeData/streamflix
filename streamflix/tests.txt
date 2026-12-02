@@ -7,6 +7,8 @@ integrity-test.mjs
 metadata-language-test.mjs
 party-roles-test.mjs
 quick-play-test.mjs
+see-all-test.mjs
+simkl-browse-test.mjs
 simkl-test.mjs
 starter-addons-test.mjs
 subtitle-drop-test.mjs

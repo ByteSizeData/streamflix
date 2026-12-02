@@ -135,23 +135,16 @@ struct GlassCircle: View {
     }
 }
 
-/** "Continue Watching ›": a row's title, which opens all of it */
+/** A row's title when there is nothing more of it to open (a row with more has Shelf's link) */
 struct SectionHeader: View {
     var title: String
-    var action: (() -> Void)?
     var body: some View {
-        Button {
-            action?()
-        } label: {
-            HStack(spacing: 4) {
-                Text(title).font(.title2.bold()).lineLimit(1)
-                if action != nil { Image(systemName: "chevron.right").font(.title3.weight(.bold)).foregroundStyle(Dx.muted) }
-            }
+        Text(title)
+            .font(.title2.bold())
+            .lineLimit(1)
             .foregroundStyle(.white)
-        }
-        .buttonStyle(.plain)
-        .disabled(action == nil)
-        .padding(.horizontal, Dx.gutter)
+            .accessibilityAddTraits(.isHeader)
+            .padding(.horizontal, Dx.gutter)
     }
 }
 

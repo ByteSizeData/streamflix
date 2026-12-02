@@ -9,6 +9,9 @@ struct HomeView: View {
     @State private var account = false
     @State private var party = false
     @State private var tv = false
+    /** Simkl, opened from Profile (the sheet closes first, then it opens here) */
+    @State private var simkl = false
+    @State private var simklNext = false
     @State private var kind: String?
     @State private var pastBillboard = false
     @Environment(\.horizontalSizeClass) private var sizeClass
@@ -30,7 +33,7 @@ struct HomeView: View {
                     kinds
                     if kind == "anime" { animeLists }
                     if !stremio.continueWatching.isEmpty && kind == nil {
-                        Shelf(title: "Continue Watching") {
+                        Shelf(title: "Continue Watching", see: .library) {
                             ForEach(stremio.continueWatching) { item in
                                 ContinueTile(item: item, width: min(max(width * 0.68, 260), 360))
                             }
@@ -79,8 +82,9 @@ struct HomeView: View {
         .toolbarTitleDisplayMode(.inlineLarge)
         .toolbarBackgroundVisibility(.hidden, for: .navigationBar)
         .modifier(HomeToolbar(party: $party, tv: $tv, account: $account, email: stremio.account?.email))
-        .sheet(isPresented: $account) { AccountView() }
+        .sheet(isPresented: $account, onDismiss: { openSimklNext() }) { AccountView(openSimkl: { simklNext = true }) }
         .sheet(isPresented: $party) { PartyView() }
+        .navigationDestination(isPresented: $simkl) { SimklView(query: SimklQuery(tab: "mine")) }
         // Play on TV: the TVs to pick from, then the chosen TV's remote (RootView shows it, so it
         // can also come up by itself from a title's page when Play sends something to the TV)
         .onChange(of: tv) { _, open in
@@ -113,12 +117,32 @@ struct HomeView: View {
                     .dxGlassButton()
                     .tint(on ? .white : nil)
                 }
+                // Simkl: its lists and genres, and the viewer's own lists there (a screen of its own, not a filter;
+                // none for a kids profile, as Simkl is off for it)
+                if stremio.viewer?.kids != true {
+                    NavigationLink(value: Route.simkl(SimklQuery())) {
+                        HStack(spacing: 6) {
+                            Text("Simkl")
+                            Image(systemName: "chevron.right").font(.caption.weight(.bold))
+                        }
+                        .font(.subheadline.weight(.semibold))
+                        .padding(.horizontal, 6)
+                    }
+                    .dxGlassButton()
+                }
             }
             .padding(.horizontal, Dx.gutter)
         }
         .scrollIndicators(.hidden)
         .opacity(types.count > 1 ? 1 : 0)
         .frame(height: types.count > 1 ? nil : 0)
+    }
+
+    /** Profile closed after its Simkl line was picked: Simkl opens on Home */
+    private func openSimklNext() {
+        guard simklNext else { return }
+        simklNext = false
+        simkl = true
     }
 
     private func titleRow(_ name: String, _ items: [Title], rank: Bool = false, see: Route? = nil) -> some View {

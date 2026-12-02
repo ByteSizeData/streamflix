@@ -4,6 +4,14 @@ StreamFlix is [dx.bi](https://github.com/notdxbi/dxbi-stremio) with the changes 
 changes are in [CHANGELOG.md](../CHANGELOG.md). The entries here were written while the build was
 still called "dx.bi, Simkl build", newest first; StreamFlix's own releases are above them.
 
+## StreamFlix 2.38.418
+
+The TV app, phones, tablets, the iPad and the desktop apps.
+
+- **A Simkl page on every app**, laid out like simkl.com: **Discover** (trending today, this week, this month; airing next, premieres and last aired for TV and anime; coming soon and new on disc for films), **Genres** (every genre Simkl has for TV, anime and films), **My Lists** (Watching, Plan to Watch, Completed, On Hold, Dropped) and **Custom Lists** (your own lists, for PRO and VIP accounts). Filters: TV Shows / Anime / Movies, sort (most watched, top rated, Simkl rank, newest, A to Z; and your own: last watched, date added, your rating) and decade. Posters carry Simkl, IMDb or MAL scores and open their title. Public lists come from Simkl's free data files and cost nothing of your daily Simkl allowance. On the TV and the computer it is a **Simkl** tab in the top bar (also in Discover's menu, "Browse Simkl" in the Simkl dialog, and See All on Home's Simkl rows); on phones and the iPad a Simkl pill on Home, an entry in Discover's menu and in Profile, with a Connect Simkl sheet (the phone and iPad apps had no way to connect Simkl before).
+- **See All on Home's rows works.** On a TV not signed in to a Stremio account, See All on Continue watching and My List led to a page that only said "Library is only available for logged in users", and Back took three presses to leave it. StreamFlix now draws those lists itself as a full grid you can move through with the remote, and one Back returns to Home. Every row's See All is opened the same way, for the remote's OK, Enter, a click or a tap. Simkl rows have theirs back (it opens the Simkl page on that list). Phones: My List on Home has its See all, and a See all pressed while the app is still starting no longer spins forever. iPad: Continue Watching has its See All, and a list that didn't load says so with Try Again.
+- **An MKV whose subtitles are kept compressed plays.** Some releases store their subtitle tracks zlib-compressed, and the player turned the whole file down ("ContentCompAlgo 0 not supported"; the app then moved on to another stream). Those subtitles are now unpacked as they are read, and the file plays with them.
+
 ## StreamFlix 2.38.417
 
 The TV app, phones, tablets, the iPad and the desktop apps.

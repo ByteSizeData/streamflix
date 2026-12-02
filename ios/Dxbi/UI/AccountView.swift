@@ -67,6 +67,8 @@ struct WelcomeView: View {
 struct AccountView: View {
     @Environment(Stremio.self) private var stremio
     @Environment(\.dismiss) private var dismiss
+    /** Opens the Simkl screen once this sheet has closed (it has posters to open, which this sheet's own pages can't) */
+    var openSimkl: (() -> Void)?
 
     var body: some View {
         @Bindable var stremio = stremio
@@ -86,6 +88,22 @@ struct AccountView: View {
                     NavigationLink { AddonsView() } label: { Label("Addons", systemImage: "puzzlepiece.extension.fill") }
                     NavigationLink { DownloadsView() } label: { Label("Downloads", systemImage: "arrow.down.circle.fill") }
                     NavigationLink { StatsView() } label: { Label("Your Stats", systemImage: "chart.bar.fill") }
+                    // (Simkl is off for a kids profile)
+                    if let openSimkl, stremio.viewer?.kids != true {
+                        Button {
+                            openSimkl()
+                            dismiss()
+                        } label: {
+                            Label {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Simkl")
+                                    Text("Your lists, custom lists and every genre").font(.footnote).foregroundStyle(Dx.muted)
+                                }
+                            } icon: {
+                                Image(systemName: "list.star")
+                            }
+                        }
+                    }
                     NavigationLink { CustomiseHomeView() } label: { Label("Customise Home", systemImage: "square.stack.3d.up.fill") }
                     NavigationLink { DxbiSettingsView() } label: { Label("dx.bi Settings", systemImage: "slider.horizontal.3") }
                     NavigationLink { PlaybackSettingsView() } label: { Label("Playback", systemImage: "play.rectangle.fill") }

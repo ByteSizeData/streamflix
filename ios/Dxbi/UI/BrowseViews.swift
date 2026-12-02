@@ -144,6 +144,8 @@ struct DiscoverView: View {
     @Environment(Stremio.self) private var stremio
     /** Anime Ultra, picked from the catalog menu */
     @State private var ultra = false
+    /** Simkl, picked from the catalog menu */
+    @State private var simkl = false
 
     var body: some View {
         ScrollView {
@@ -162,6 +164,7 @@ struct DiscoverView: View {
         .screenBackground()
         .navigationTitle("Discover")
         .navigationDestination(isPresented: $ultra) { AnimeView(source: "anilist", list: "trending") }
+        .navigationDestination(isPresented: $simkl) { SimklView() }
         .onAppear { stremio.discoverStart() }
         .onChange(of: stremio.allRows.count) { stremio.discoverStart() }
     }
@@ -179,6 +182,10 @@ struct DiscoverView: View {
                 HStack(spacing: 8) {
                     Menu {
                         Button { ultra = true } label: { Label("Anime Ultra", systemImage: "sparkles") }
+                        // (Simkl is off for a kids profile)
+                        if stremio.viewer?.kids != true {
+                            Button { simkl = true } label: { Label("Simkl", systemImage: "list.star") }
+                        }
                         Divider()
                         ForEach(d.catalogs) { c in
                             Button { if let l = c.link { stremio.discover(link: l) } } label: {
@@ -224,19 +231,57 @@ struct BrowseView: View {
     @Environment(Stremio.self) private var stremio
     var link: String
     var name: String
+    /** Asked for a while ago and nothing has come (the page was away, or the catalog's addon is): the way to ask again shows */
+    @State private var stalled = false
+    /** Each time it is asked for: the wait for it starts again */
+    @State private var asks = 0
+
+    /** Discover's catalog once it's this row's (the Discover tab and the other rows use the same one) */
+    private var catalog: Discover? { stremio.discoverLink == link ? stremio.discover : nil }
 
     var body: some View {
         ScrollView {
-            if let d = stremio.discover {
+            if let d = catalog, !d.items.isEmpty {
                 PosterGrid(items: d.items) { if d.nextPage { stremio.discoverMore() } }
-                if d.state == .loading { ProgressView().padding() }
+                if d.state == .loading { ProgressView().frame(maxWidth: .infinity).padding() }
+            } else if let d = catalog, d.state == .ready || d.state == .failed {
+                missing("Nothing here", "This list has nothing to show right now.")
+            } else if stalled {
+                missing("This list didn't load", "Check your connection, then try again.")
+            } else {
+                ProgressView().frame(maxWidth: .infinity).padding(60)
             }
         }
         .padding(.bottom, 30)
         .screenBackground()
         .navigationTitle(name)
         .navigationBarTitleDisplayMode(.inline)
-        .onAppear { stremio.discover(link: link) }
+        // When it comes into view and when the page is up (again); not when it already shows this
+        // catalog, so Back from a title keeps the place
+        .task(id: stremio.ready) {
+            if stremio.ready, stremio.discoverLink != link { ask() }
+        }
+        .task(id: asks) {
+            stalled = false
+            try? await Task.sleep(for: .seconds(12))
+            if !Task.isCancelled { stalled = true }
+        }
+    }
+
+    /// Nothing to draw, said so, with the way to ask again
+    private func missing(_ title: String, _ words: String) -> some View {
+        ContentUnavailableView {
+            Label(title, systemImage: "square.grid.2x2")
+        } description: {
+            Text(words)
+        } actions: {
+            Button("Try Again") { ask() }.dxGlassButton()
+        }
+    }
+
+    private func ask() {
+        asks += 1
+        stremio.discover(link: link)
     }
 }
 

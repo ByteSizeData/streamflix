@@ -36,6 +36,7 @@ import androidx.compose.material.icons.automirrored.filled.ExitToApp
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.BarChart
+import androidx.compose.material.icons.filled.Bookmarks
 import androidx.compose.material.icons.filled.BugReport
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Subtitles
@@ -92,6 +93,8 @@ fun ProfileScreen(
     onSettings: () -> Unit,
     onStremioSettings: () -> Unit,
     onStats: () -> Unit,
+    /** The Simkl screen (null: no line for it, as for a kids viewer) */
+    onSimkl: (() -> Unit)?,
 ) {
     val account by stremio.account.collectAsState()
     val viewers by stremio.viewers.collectAsState()
@@ -127,6 +130,7 @@ fun ProfileScreen(
             Column(Modifier.padding(top = 6.dp)) {
                 Line(Icons.Filled.VideoLibrary, "Library", "Everything you've added or watched", onClick = onLibrary)
                 Line(Icons.Filled.Download, "Downloads", "Films and episodes saved to watch offline", onClick = onDownloads)
+                if (onSimkl != null) Line(Icons.Filled.Bookmarks, "Simkl", "Your lists, custom lists and every genre", onClick = onSimkl)
                 Line(Icons.Filled.BarChart, "Your stats", "How long you've watched, what and when", onClick = onStats)
                 Line(Icons.Filled.Tune, "Customise Home", "Order and hide Home's rows", onClick = onCustomiseHome)
                 Line(Icons.Filled.Settings, "dx.bi settings", "Rows, reviews, skipping, watch party and more", onClick = onSettings)
