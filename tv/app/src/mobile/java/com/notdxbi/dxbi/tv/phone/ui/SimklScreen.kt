@@ -348,7 +348,7 @@ fun SimklScreen(stremio: Stremio, startTab: String, startType: String, startList
     if (disconnecting) AlertDialog(
         onDismissRequest = { disconnecting = false },
         title = { Text("Disconnect Simkl?") },
-        text = { Text("Your lists and custom lists leave dx.bi, and what you watch is no longer marked on Simkl, until you connect again. Nothing on Simkl is deleted.", color = Dx.Muted) },
+        text = { Text("Your lists and custom lists leave StreamFlix, and what you watch is no longer marked on Simkl, until you connect again. Nothing on Simkl is deleted.", color = Dx.Muted) },
         confirmButton = {
             TextButton(onClick = {
                 disconnecting = false
@@ -627,7 +627,7 @@ private fun SimklMenu(account: SimklAccount?, onRefresh: () -> Unit, onConnect: 
 
 /**
  * Connect Simkl, as a sheet: the viewer's own Simkl client ID when none is saved, then a code to type
- * on Simkl's own site (so the Simkl password never comes near dx.bi). The page does the signing in
+ * on Simkl's own site (so the Simkl password never comes near StreamFlix). The page does the signing in
  * and keeps the key; this shows where it has got to, asking about once a second while a code waits.
  * [newerKey]: opened because Custom Lists needs Simkl's newer sign-in, which an older app's client ID
  * can't give (another is asked for). [onClose] is told whether Simkl is now connected.
@@ -715,7 +715,7 @@ private fun SimklConnectSheet(stremio: Stremio, hasClientId: Boolean, newerKey: 
                 .windowInsetsPadding(WindowInsets.navigationBars).padding(bottom = 20.dp),
         ) {
             Text("Connect Simkl", style = MaterialTheme.typography.headlineMedium, color = Dx.Text)
-            Text("Your lists and custom lists from Simkl, here in dx.bi", color = Dx.Muted, style = MaterialTheme.typography.bodyMedium)
+            Text("Your lists and custom lists from Simkl, here in StreamFlix", color = Dx.Muted, style = MaterialTheme.typography.bodyMedium)
             Spacer(Modifier.height(18.dp))
             if (code != null) {
                 val address = code.url.removePrefix("https://").removePrefix("www.").substringBefore('?').trimEnd('/')
@@ -746,7 +746,7 @@ private fun SimklConnectSheet(stremio: Stremio, hasClientId: Boolean, newerKey: 
                         color = Dx.Text, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(bottom = 8.dp),
                     )
                     Text(
-                        "Simkl needs a free app key of your own. Sign in at simkl.com/settings/developer, create a new app (any name, say \"dx.bi\"; choose a TV, device or command-line type if it asks; if it wants a redirect address, use urn:ietf:wg:oauth:2.0:oob), and paste its Client ID here.",
+                        "Simkl needs a free app key of your own. Sign in at simkl.com/settings/developer, create a new app (any name, say \"StreamFlix\"; choose a TV, device or command-line type if it asks; if it wants a redirect address, use urn:ietf:wg:oauth:2.0:oob), and paste its Client ID here.",
                         color = Dx.Muted, style = MaterialTheme.typography.bodyMedium,
                     )
                     Text("It only ever goes to Simkl.", color = Dx.Muted, style = MaterialTheme.typography.bodyMedium)
@@ -769,7 +769,7 @@ private fun SimklConnectSheet(stremio: Stremio, hasClientId: Boolean, newerKey: 
                         modifier = Modifier.fillMaxWidth(),
                     )
                 } else {
-                    Text("You sign in on Simkl's own site, with a code to type there: your Simkl password never comes near dx.bi.", color = Dx.Muted, style = MaterialTheme.typography.bodyMedium)
+                    Text("You sign in on Simkl's own site, with a code to type there: your Simkl password never comes near StreamFlix.", color = Dx.Muted, style = MaterialTheme.typography.bodyMedium)
                 }
                 problem?.let { Text(it, color = Dx.Accent, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 10.dp)) }
                 Spacer(Modifier.height(16.dp))

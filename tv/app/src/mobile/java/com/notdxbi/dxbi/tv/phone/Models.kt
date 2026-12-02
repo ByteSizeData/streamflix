@@ -124,7 +124,7 @@ data class SimklMeta(
         private val SHOWS = TRENDING + listOf("airing" to "Airing next", "premieres" to "Premieres", "aired" to "Last aired")
         private val WATCHED = listOf("watching" to "Watching", "plantowatch" to "Plan to Watch", "completed" to "Completed", "hold" to "On Hold", "dropped" to "Dropped")
 
-        /** As dx.bi has them: shown until the page says, and for anything it leaves out */
+        /** As StreamFlix has them: shown until the page says, and for anything it leaves out */
         val BUILT_IN = SimklMeta(
             tabs = listOf("discover" to "Discover", "genres" to "Genres", "mine" to "My Lists", "custom" to "Custom Lists"),
             types = listOf("tv" to "TV Shows", "anime" to "Anime", "movies" to "Movies"),
@@ -372,7 +372,7 @@ data class Stream(
     }
 }
 
-/** A stream as dx.bi's stream list reads it (api.phone.streams: describeStream in the plugin) */
+/** A stream as StreamFlix's stream list reads it (api.phone.streams: describeStream in the plugin) */
 data class StreamOption(
     val index: Int,
     val play: String,
@@ -519,7 +519,7 @@ data class Account(val signedIn: Boolean, val email: String?, val avatar: String
     }
 }
 
-/** dx.bi's own Home rows (window.__dxbi.phone) */
+/** StreamFlix's own Home rows (window.__dxbi.phone) */
 data class ListRow(val name: String, val items: List<Title>)
 
 data class Airing(
