@@ -1,0 +1,111 @@
+name: Desktop apps
+
+# Builds the Windows, Mac and Linux apps from a release's tag and attaches them to that release.
+# streamflix/release.mjs starts it for every release; it can also be started by hand from the
+# Actions tab, for every platform or only some ("only", like "mac-arm64" or "win-x64,linux-x64").
+# latest*.yml and the block maps are what the Windows and Linux apps update themselves from. The Mac
+# app isn't signed, so it can't update itself: Mac releases carry just the .dmg.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build, like v2.38.418"
+        required: true
+      attach:
+        description: "Attach the files to that release"
+        type: boolean
+        default: true
+      only:
+        description: "Only these, comma-separated (win-x64, mac-x64, mac-arm64, linux-x64, linux-arm64); empty for all"
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: desktop-${{ inputs.tag }}-${{ inputs.only }}
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.pick.outputs.matrix }}
+    steps:
+      - id: pick
+        env:
+          ONLY: ${{ inputs.only }}
+        run: |
+          all='[
+            {"os":"ubuntu-latest","target":"linux","arch":"x64"},
+            {"os":"ubuntu-24.04-arm","target":"linux","arch":"arm64"},
+            {"os":"windows-latest","target":"win","arch":"x64"},
+            {"os":"macos-15-intel","target":"mac","arch":"x64"},
+            {"os":"macos-15","target":"mac","arch":"arm64"}
+          ]'
+          if [ -z "$ONLY" ]; then picked="$all"
+          else picked=$(echo "$all" | jq -c --arg only "$ONLY" '[ .[] | select(($only | split(",") | map(gsub(" "; ""))) | index("\(.target)-\(.arch)")) ]')
+          fi
+          [ "$(echo "$picked" | jq length)" -gt 0 ] || { echo "::error::\"$ONLY\" names no platform"; exit 1; }
+          echo "matrix=$(echo "$picked" | jq -c '{include: .}')" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: plan
+    name: ${{ matrix.target }} ${{ matrix.arch }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - run: npm ci
+
+      # Windows plays videos with mpv, bundled into the app (core/MpvShell.ts)
+      - name: mpv
+        if: matrix.target == 'win'
+        shell: bash
+        run: bash scripts/fetch-mpv.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: Build
+        run: npm run build:${{ matrix.target }}:${{ matrix.arch }} -- --publish never
+        env:
+          # macOS builds aren't signed: don't go looking for a certificate
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+
+      - name: Files to keep
+        shell: bash
+        run: |
+          if [ "${{ matrix.target }}" = "mac" ]; then rm -f release-builds/latest-mac.yml release-builds/*.blockmap; fi
+          ls -l release-builds/*.exe release-builds/*.dmg release-builds/*.AppImage release-builds/latest*.yml release-builds/*.blockmap 2>/dev/null || true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: streamflix-desktop-${{ matrix.target }}-${{ matrix.arch }}-${{ inputs.tag }}
+          path: |
+            app/release-builds/*.exe
+            app/release-builds/*.dmg
+            app/release-builds/*.AppImage
+            app/release-builds/latest*.yml
+            app/release-builds/*.blockmap
+          if-no-files-found: error
+
+      - name: Attach to the release
+        if: inputs.attach
+        shell: bash
+        run: gh release upload "${{ inputs.tag }}" $(ls release-builds/*.exe release-builds/*.dmg release-builds/*.AppImage release-builds/latest*.yml release-builds/*.blockmap 2>/dev/null) --clobber --repo "${{ github.repository }}"
+        env:
+          GH_TOKEN: ${{ github.token }}

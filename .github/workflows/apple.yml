@@ -1,46 +1,40 @@
-name: iPhone app
+name: iPhone and iPad app
 
-# Builds dx.bi for iPhone (ios/) on a Mac and keeps dxbi.ipa as a workflow artifact; publishing a
-# release attaches it to the release. The IPA isn't signed: SideStore, AltStore or Sideloadly sign it
-# with your own Apple ID when they install it.
+# Builds streamflix.ipa from a release's tag on a Mac and attaches it to that release.
+# streamflix/release.mjs starts it for every release; it can also be started by hand from the
+# Actions tab (with "attach" off it only keeps the IPA as a workflow artifact). The IPA isn't
+# signed: a signing service (Signulous) or a sideloading app signs it when it installs it.
 on:
-  push:
-    branches: [main]
-    paths:
-      - ios/**
-      - dxbi.plugin.js
-      - tv/app/src/main/assets/dxbi-tv.js
-      - tv/app/src/mobile/assets/dxbi-engine.js
-      - .github/workflows/ios.yml
-  pull_request:
-    paths:
-      - ios/**
-      - tv/app/src/main/assets/dxbi-tv.js
-      - tv/app/src/mobile/assets/dxbi-engine.js
-      - .github/workflows/ios.yml
-  release:
-    types: [published]
   workflow_dispatch:
     inputs:
+      tag:
+        description: "Release tag to build, like v2.38.418"
+        required: true
+      attach:
+        description: "Attach the IPA to that release"
+        type: boolean
+        default: true
       runner:
-        description: "Mac to build on (macos-15-intel when GitHub's Apple-chip Macs are all busy)"
-        default: macos-26
+        description: "Mac to build on (GitHub's newest Macs can stay queued for hours)"
+        default: macos-15-intel
 
 permissions:
   contents: write
 
 concurrency:
-  group: ios-${{ github.ref }}
-  cancel-in-progress: true
+  group: apple-${{ inputs.tag }}
 
 jobs:
   ipa:
-    runs-on: ${{ inputs.runner || 'macos-26' }}
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 90
     defaults:
       run:
         working-directory: ios
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
 
       - name: Tools
         run: |
@@ -59,7 +53,6 @@ jobs:
       - name: Build
         run: |
           set -o pipefail
-          # the app has dx.bi's version (the plugin's), like the Android apps
           version=$(grep -m1 -oE '@version[[:space:]]+[0-9.]+' ../dxbi.plugin.js | awk '{print $2}')
           xcodegen generate
           xcodebuild build \
@@ -72,17 +65,18 @@ jobs:
             | xcbeautify --renderer github-actions
           mkdir -p Payload
           cp -R build/Build/Products/Release-iphoneos/Dxbi.app Payload/
-          zip -qry dxbi.ipa Payload
-          ls -lh dxbi.ipa
+          zip -qry ../streamflix.ipa Payload
+          ls -lh ../streamflix.ipa
 
       - uses: actions/upload-artifact@v4
         with:
-          name: dxbi-ios
-          path: ios/dxbi.ipa
+          name: streamflix-ios-${{ inputs.tag }}
+          path: streamflix.ipa
           if-no-files-found: error
 
       - name: Attach to the release
-        if: github.event_name == 'release'
-        run: gh release upload "${{ github.event.release.tag_name }}" dxbi.ipa --clobber
+        if: inputs.attach
+        working-directory: .
+        run: gh release upload "${{ inputs.tag }}" streamflix.ipa --clobber --repo "${{ github.repository }}"
         env:
           GH_TOKEN: ${{ github.token }}

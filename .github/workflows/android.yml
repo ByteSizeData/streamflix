@@ -1,0 +1,96 @@
+name: Android apps
+
+# Builds streamflix-tv.apk (Android TV, Google TV, Fire TV) and streamflix-mobile.apk (phones and
+# tablets) from a release's tag, signs them with StreamFlix's key and attaches them to that release.
+# streamflix/release.mjs starts it for every release; it can also be started by hand from the
+# Actions tab (with "attach" off it only keeps the APKs as a workflow artifact).
+#
+# Secrets (Settings > Secrets and variables > Actions):
+#   STREAMFLIX_KEYSTORE_B64       the keystore, base64-encoded
+#   STREAMFLIX_KEYSTORE_PASSWORD  its password (the key "streamflix" uses the same one)
+# The APKs must carry the certificate every installed StreamFlix already has (SIGNER below):
+# Android refuses an update signed by any other key, so anything else stops the run unattached.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build, like v2.38.418"
+        required: true
+      attach:
+        description: "Attach the APKs to that release"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: android-${{ inputs.tag }}
+
+env:
+  # SHA-256 of the signing certificate (CN=StreamFlix) of every StreamFlix Android app released so far
+  SIGNER: 911ef3f7669574d79e5b05ed5001f9cf008404b654e0c52b012012398180ac38
+
+jobs:
+  apks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Signing key
+        env:
+          KEYSTORE_B64: ${{ secrets.STREAMFLIX_KEYSTORE_B64 }}
+        run: |
+          if [ -z "$KEYSTORE_B64" ]; then
+            echo "::error::The secret STREAMFLIX_KEYSTORE_B64 isn't set, so nothing was built: an APK signed by another key could not update the installed apps."
+            exit 1
+          fi
+          printf '%s' "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/streamflix.jks"
+
+      - name: Build
+        working-directory: tv
+        env:
+          DXBI_TV_KEYSTORE: ${{ runner.temp }}/streamflix.jks
+          DXBI_TV_KEYSTORE_PASSWORD: ${{ secrets.STREAMFLIX_KEYSTORE_PASSWORD }}
+          DXBI_TV_KEY_ALIAS: streamflix
+          DXBI_TV_KEY_PASSWORD: ${{ secrets.STREAMFLIX_KEYSTORE_PASSWORD }}
+          DXBI_UPDATE_REPO: ${{ github.repository }}
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleTvRelease assembleMobileRelease --no-daemon --console=plain
+          cp app/build/outputs/apk/tv/release/app-tv-release.apk ../streamflix-tv.apk
+          cp app/build/outputs/apk/mobile/release/app-mobile-release.apk ../streamflix-mobile.apk
+          rm -f "$RUNNER_TEMP/streamflix.jks"
+
+      - name: Same key as the installed apps
+        run: |
+          apksigner=$(ls -d "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
+          for apk in streamflix-tv.apk streamflix-mobile.apk; do
+            got=$("$apksigner" verify --print-certs "$apk" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p')
+            echo "$apk: $got"
+            if [ "$got" != "$SIGNER" ]; then
+              echo "::error::$apk is signed by a different certificate ($got), so installed apps would refuse it. Nothing was attached."
+              exit 1
+            fi
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: streamflix-android-${{ inputs.tag }}
+          path: |
+            streamflix-tv.apk
+            streamflix-mobile.apk
+          if-no-files-found: error
+
+      - name: Attach to the release
+        if: inputs.attach
+        run: gh release upload "${{ inputs.tag }}" streamflix-tv.apk streamflix-mobile.apk --clobber --repo "${{ github.repository }}"
+        env:
+          GH_TOKEN: ${{ github.token }}

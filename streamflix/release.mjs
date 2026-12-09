@@ -4,9 +4,10 @@
 //   node streamflix/release.mjs            on a computer, from a clean checkout of the pushed branch
 //   node streamflix/release.mjs --ci       inside the Follow dx.bi workflow
 //
-//   --apks          also build the two Android apps here, signed with tv/keystore.properties, and
-//                   attach them (for when the repository has no signing secrets; otherwise GitHub
-//                   builds them). Wants JAVA_HOME (a JDK 17 or newer) and tv/local.properties.
+//   --apks          build the two Android apps here instead, signed with tv/keystore.properties, and
+//                   attach them (otherwise GitHub builds them with the repository's signing secrets,
+//                   .github/workflows/android.yml). Wants JAVA_HOME (a JDK 17 or newer) and
+//                   tv/local.properties.
 //   --no-tv         with --apks: leave the TV app out of this release (the TV then isn't offered
 //                   an update: its app looks for streamflix-tv.apk in the latest release)
 //   --notes "text"  what's new, for the release page
@@ -15,7 +16,8 @@
 // A release is: this branch, with streamflix/brand.mjs run over it (the name, the pictures, the
 // version), committed under a tag vX.Y.N. The apps look at the latest release: the plugin attached
 // to it reaches them by itself, and the Android apps offer and install the new APK. GitHub builds
-// the iPhone/iPad IPA (and the APKs, given the signing secrets) and attaches them.
+// the apps from the tag and attaches them: android.yml, apple.yml and desktop.yml, which this asks to
+// run (from a computer or from .github/workflows/release.yml alike).
 //
 // The version: dx.bi's X.Y.Z, then StreamFlix's own count for it in the last part: 2.38.4 gives
 // 2.38.401, 2.38.402 … and dx.bi 2.38.5 gives 2.38.501.
@@ -94,11 +96,12 @@ if (dry) {
   inWork("git", ["push", remote, tag]);
   inWork("gh", ["release", "create", tag, "dxbi.plugin.js", "--repo", repo, "--verify-tag", "--title", `StreamFlix ${version}`, "--notes", notes]);
   say(`published ${tag} with the plugin`);
-  if (ci) {
-    // A release made by a workflow doesn't start other workflows by itself: they're asked to run
-    for (const workflow of ["android.yml", "apple.yml"]) inWork("gh", ["workflow", "run", workflow, "--repo", repo, "--ref", "streamflix", "-f", `tag=${tag}`]);
-    say("asked for the Android and iPhone/iPad builds");
-  }
+  // GitHub builds the apps from the tag and attaches them. (A release made by a workflow doesn't start
+  // other workflows by itself, so they're asked to run, from a computer just the same.) With --apks the
+  // Android apps are built here instead.
+  const builds = ["apple.yml", "desktop.yml", ...(apks ? [] : ["android.yml"])];
+  for (const workflow of builds) inWork("gh", ["workflow", "run", workflow, "--repo", repo, "--ref", "streamflix", "-f", `tag=${tag}`]);
+  say(`asked GitHub for the ${apks ? "iPhone/iPad and desktop" : "Android, iPhone/iPad and desktop"} builds`);
 }
 
 if (apks) {

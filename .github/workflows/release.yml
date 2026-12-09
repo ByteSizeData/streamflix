@@ -1,0 +1,47 @@
+name: Release StreamFlix
+
+# Publishes a StreamFlix release of the streamflix branch as it stands, from GitHub alone: Actions >
+# Release StreamFlix > Run workflow (on github.com or in the GitHub phone app). streamflix/release.mjs
+# brands the branch, tags it vX.Y.N, publishes the release with the plugin, and starts the builds that
+# attach the apps: Android (signed with StreamFlix's key), iPhone/iPad, Windows, Mac and Linux. The
+# installed apps then find the new release by themselves.
+on:
+  workflow_dispatch:
+    inputs:
+      notes:
+        description: "What's new, for the release page (optional)"
+        default: ""
+      dry:
+        description: "Rehearse only: brand and tag in the runner, publish nothing"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: release-streamflix
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: streamflix
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NOTES: ${{ inputs.notes }}
+        run: |
+          args=(--ci --remote origin)
+          if [ -n "$NOTES" ]; then args+=(--notes "$NOTES"); fi
+          if [ "${{ inputs.dry }}" = "true" ]; then args+=(--dry); fi
+          node streamflix/release.mjs "${args[@]}"

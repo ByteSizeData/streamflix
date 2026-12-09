@@ -1,0 +1,114 @@
+name: Follow dx.bi
+
+# Keeps StreamFlix current by itself. Every few hours: when dx.bi has a release newer than the one
+# this branch holds (streamflix/upstream), its changes are laid over the branch, the page's scripts
+# and the tests are checked, and a StreamFlix release is published (streamflix/release.mjs, which
+# starts the builds of every app); the apps pick the release up on their own.
+#
+# When dx.bi's changes clash with StreamFlix's, or a check fails, nothing is changed: the run fails
+# and the issue "Follow dx.bi needs a hand" says what needs doing by hand, once per problem.
+# To publish the branch as it stands (after a StreamFlix change or a merge by hand), run
+# Release StreamFlix instead.
+on:
+  schedule:
+    - cron: "23 */6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+  actions: write
+
+concurrency:
+  group: follow-dxbi
+  cancel-in-progress: false
+
+jobs:
+  follow:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      UPSTREAM: notdxbi/dxbi-stremio
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: streamflix
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Lay dx.bi's newest release over the branch, if there is one
+        id: merge
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          echo "new=false" >> "$GITHUB_OUTPUT"
+          have=$(tr -d '[:space:]' < streamflix/upstream)
+          latest=$(gh api "repos/$UPSTREAM/releases/latest" --jq .tag_name)
+          echo "this branch holds dx.bi $have; dx.bi's latest release is $latest"
+          if [ "$latest" = "$have" ]; then exit 0; fi
+          # only ever forwards
+          newest=$(printf '%s\n%s\n' "${have#v}" "${latest#v}" | sort -V | tail -n 1)
+          if [ "$newest" != "${latest#v}" ]; then echo "$latest isn't newer than $have: nothing to do"; exit 0; fi
+          git fetch --no-tags "https://github.com/$UPSTREAM.git" "refs/tags/$have:refs/upstream/have" "refs/tags/$latest:refs/upstream/latest"
+          # dx.bi's changes between its two releases, laid over this branch (streamflix/follow.mjs
+          # says how, and what it does differently from a plain merge)
+          status=0
+          node streamflix/follow.mjs "$have" "$latest" || status=$?
+          if [ "$status" = 2 ]; then
+            echo "problem=dx.bi $latest doesn't merge by itself: its changes clash with StreamFlix's own (the files are listed in the run's log). Merge $latest by hand, write $latest into streamflix/upstream, push, and run Release StreamFlix." >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$status" != 0 ]; then exit "$status"; fi
+          git commit -q -m "dx.bi ${latest#v} merged" -m "dx.bi's changes from $have to $latest (https://github.com/$UPSTREAM/releases/tag/$latest), laid over StreamFlix by the Follow dx.bi workflow."
+          echo "new=true" >> "$GITHUB_OUTPUT"
+
+      - name: Check the page's scripts and run the tests
+        id: check
+        if: steps.merge.outputs.new == 'true' && steps.merge.outputs.problem == ''
+        run: |
+          set -uo pipefail
+          failed=""
+          for f in dxbi.plugin.js tv/app/src/main/assets/dxbi-tv.js tv/app/src/mobile/assets/dxbi-engine.js; do
+            node --check "$f" || failed="$failed $f"
+          done
+          while read -r t; do
+            t=$(printf '%s' "$t" | tr -d '\r')
+            [ -z "$t" ] && continue
+            echo "::group::$t"
+            node "tools/$t" || failed="$failed $t"
+            echo "::endgroup::"
+          done < streamflix/tests.txt
+          if [ -n "$failed" ]; then
+            echo "problem=These checks fail on the branch as it would be released:$failed. Nothing was published." >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish the release
+        if: steps.merge.outputs.new == 'true' && steps.merge.outputs.problem == '' && steps.check.outputs.problem == ''
+        run: |
+          set -euo pipefail
+          git push origin HEAD:streamflix
+          node streamflix/release.mjs --ci
+
+      - name: Say so when it can't be done by itself
+        if: steps.merge.outputs.problem != '' || steps.check.outputs.problem != ''
+        env:
+          PROBLEM: ${{ steps.merge.outputs.problem }}${{ steps.check.outputs.problem }}
+        run: |
+          title="Follow dx.bi needs a hand"
+          open=$(gh issue list --state open --search "\"$title\" in:title" --json number --jq '.[0].number // empty')
+          body="$PROBLEM"$'\n\n'"Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          if [ -z "$open" ]; then
+            gh issue create --title "$title" --body "$body"
+          elif ! gh issue view "$open" --json body,comments --jq '[.body] + [.comments[].body] | join(" ")' | grep -qF "$PROBLEM"; then
+            gh issue comment "$open" --body "$body"
+          else
+            # Said once per problem: while it waits for the hand-merge, the run every six hours ends
+            # quietly (a failed run would send an email each time).
+            echo "::warning::Still waiting: $PROBLEM (already said in issue #$open)"
+            exit 0
+          fi
+          exit 1

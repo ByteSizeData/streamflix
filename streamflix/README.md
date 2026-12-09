@@ -46,6 +46,10 @@ sign-ins, addons and keys are typed on the device and stay there.
      is out and opens the release: sign and install the new `streamflix.ipa` over the old one with
      your signing service, and your sign-in and settings stay. Because of step 2 this is rarely
      urgent: only changes to the app's own code need it.
+   - *Windows and Linux:* the installed app (the Windows setup, the Linux AppImage) downloads the new
+     version by itself and installs it when it is next closed. The portable Windows .exe doesn't.
+   - *Mac:* the app isn't signed with an Apple certificate, so macOS doesn't let it replace itself.
+     It says a new one is out; install the new `.dmg` over the old one.
 4. **New dx.bi versions:** the workflow [Follow dx.bi](../.github/workflows/follow-dxbi.yml) looks
    every six hours. When dx.bi has a new release it lays its changes over this branch, checks the
    scripts and runs the tests, publishes a StreamFlix release of it and starts the app builds. When
@@ -57,7 +61,14 @@ sign-ins, addons and keys are typed on the device and stay there.
 The branch `streamflix` keeps dx.bi's name and dx.bi's version lines in its sources, so that dx.bi's
 releases merge into it without a clash. A release is that branch with [brand.mjs](brand.mjs) run over
 it (the name, the pictures in [art/](art), the version), committed under a tag: the tag holds exactly
-the source the apps were built from. [release.mjs](release.mjs) does it:
+the source the apps were built from. [release.mjs](release.mjs) does it, and needs no computer of
+anyone's: on GitHub, **Actions → Release StreamFlix → Run workflow** (the GitHub phone app has the
+same button) runs it, with "what's new" for the release page if you like
+([release.yml](../.github/workflows/release.yml)). It publishes the release with the plugin, then
+starts the builds that attach the apps: [android.yml](../.github/workflows/android.yml),
+[apple.yml](../.github/workflows/apple.yml) and [desktop.yml](../.github/workflows/desktop.yml). Each
+can also be run by hand for a tag, with "attach" off to only keep the files as an artifact. From a
+computer, the same:
 
 ```sh
 node streamflix/release.mjs                 # GitHub builds the apps
@@ -71,14 +82,15 @@ Android only installs an update signed with the same key as the app it replaces.
 the Android apps, the key goes into the repository's secrets (Settings → Secrets and variables →
 Actions): `STREAMFLIX_KEYSTORE_B64` (the keystore file, base64-encoded) and
 `STREAMFLIX_KEYSTORE_PASSWORD` (alias `streamflix`). Without them the workflow builds nothing and the
-APKs are attached from a computer that has the key. The IPA needs no key.
+APKs are attached from a computer that has the key. android.yml also checks that the APKs carry the
+certificate every installed StreamFlix has (its `SIGNER`), and attaches nothing otherwise. The IPA
+and the desktop apps need no key.
 
 GitHub switches a scheduled workflow off after sixty days in which nothing changed in the
 repository, and says so by email: switch Follow dx.bi back on under Actions when that happens.
 
 ## What isn't here yet
 
-- The computer app (Windows, macOS, Linux) is still dx.bi's in this branch and isn't released from it.
 - "Report a problem" in the phone apps still describes dx.bi's Discord. Problems with StreamFlix
   belong in this repository's issues, not with dx.bi.
 - The iPad uses the iPhone app's screens, as dx.bi's does.
