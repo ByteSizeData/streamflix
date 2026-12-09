@@ -1,0 +1,105 @@
+name: Ship a release
+
+# The only way a StreamFlix release becomes the Latest one, the release every installed app updates
+# from. streamflix/release.mjs publishes each new release as a pre-release (the apps ignore those) and
+# asks for this. It:
+#   1. builds every app from the tag and attaches it: Android (android.yml), iPhone/iPad (apple.yml),
+#      Windows/Mac/Linux (desktop.yml);
+#   2. checks the whole release (streamflix/check-release.sh): every file there, the Android apps signed
+#      with StreamFlix's key and higher than the Latest release, every version the tag's, the update
+#      files matching their installers, nothing private inside;
+#   3. only then makes it Latest.
+# If anything fails, the release stays a pre-release and no device sees it: fix the cause and use
+# "Re-run failed jobs" on this run, or run this again by hand.
+#
+# By hand: "build" off only checks and makes Latest (for a held release that's already built);
+# "promote" off builds and checks but leaves it a pre-release.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "The pre-release to ship, like v2.38.419"
+        required: true
+      build:
+        description: "Build the apps (off: only check the files already there)"
+        type: boolean
+        default: true
+      android:
+        description: "Build the Android apps here (off when a computer attached them)"
+        type: boolean
+        default: true
+      promote:
+        description: "Make it the Latest release when every check passes"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ship-${{ inputs.tag }}
+
+jobs:
+  android:
+    if: inputs.build && inputs.android
+    uses: ./.github/workflows/android.yml
+    with:
+      tag: ${{ inputs.tag }}
+      attach: true
+    secrets: inherit
+
+  apple:
+    if: inputs.build
+    uses: ./.github/workflows/apple.yml
+    with:
+      tag: ${{ inputs.tag }}
+      attach: true
+
+  desktop:
+    if: inputs.build
+    uses: ./.github/workflows/desktop.yml
+    with:
+      tag: ${{ inputs.tag }}
+      attach: true
+
+  check:
+    needs: [android, apple, desktop]
+    # every build that ran must have succeeded (one left out on purpose is skipped)
+    if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          sparse-checkout: streamflix
+
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
+        with:
+          distribution: temurin
+          java-version: "21.0.9"
+
+      - name: Check the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          # optional: words that must never be published, one per line (an Actions secret)
+          AUDIT_PRIVATE_WORDS: ${{ secrets.AUDIT_PRIVATE_WORDS }}
+        run: bash streamflix/check-release.sh "$TAG"
+
+      - name: Make it the Latest release
+        if: inputs.promote
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --prerelease=false --latest
+          now=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          if [ "$now" != "$TAG" ]; then
+            echo "::error::GitHub still names $now as the Latest release."
+            exit 1
+          fi
+          echo "$TAG is now the Latest release: the apps pick it up by themselves." | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Held
+        if: ${{ !inputs.promote }}
+        run: echo "${{ inputs.tag }} passed every check and stays a pre-release. To make it Latest, run Ship a release for it with build off." | tee -a "$GITHUB_STEP_SUMMARY"

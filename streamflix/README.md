@@ -52,42 +52,82 @@ sign-ins, addons and keys are typed on the device and stay there.
      It says a new one is out; install the new `.dmg` over the old one.
 4. **New dx.bi versions:** the workflow [Follow dx.bi](../.github/workflows/follow-dxbi.yml) looks
    every six hours. When dx.bi has a new release it lays its changes over this branch, checks the
-   scripts and runs the tests, publishes a StreamFlix release of it and starts the app builds. When
-   dx.bi's changes clash with StreamFlix's own it changes nothing and opens an issue here: that
-   merge needs doing by hand.
+   scripts and runs the tests, and publishes a StreamFlix release of it, which goes through the same
+   builds and checks as any other (below). When dx.bi's changes clash with StreamFlix's own it changes
+   nothing and opens the issue "Follow dx.bi needs a hand": that merge needs doing by hand. To try
+   such releases before the apps get them, set the repository variable `FOLLOW_HOLD` to `true`.
+
+## Publishing an update (no computer needed)
+
+1. The change is on the branch `streamflix` (pushed from anywhere: a computer, a Claude session, a
+   pull request merged on github.com). New dx.bi versions arrive by themselves (above).
+2. On github.com (a phone's browser works): this repository → **Actions** → **Release StreamFlix** →
+   **Run workflow**. Type what's new if you like, and press the green **Run workflow**.
+3. That's all. About 15 minutes later the release is Latest, and the apps take it as above. Watch it
+   under Actions → **Ship a release**; a green tick at the end means it is out.
+
+The release is first published as a **pre-release**, which no app looks at. "Ship a release" builds
+every app from it, checks the whole release, and only then makes it the **Latest** release, the one
+the apps update from. If any build or check fails, it stays a pre-release, nothing reaches any device,
+and the run says what failed. After fixing the cause: **Re-run failed jobs** on that run.
+
+"Hold" on Release StreamFlix builds and checks it but leaves it a pre-release, to try it first (the
+APKs and the IPA are on its release page). To make it Latest afterwards: Actions → **Ship a release** →
+Run workflow, with its tag and "build" off.
+
+### If a release turns out bad
+
+Actions → **Release StreamFlix** → Run workflow, with **back to** set to the last good release (for
+example `v2.38.418`). Its code is published again under a new, higher version, through the same builds
+and checks, and the apps take it like any update. (Android never installs a lower version, so going back
+always means a newer number.) The branch keeps the bad change until it is fixed or reverted there.
+
+### What the checks are
+
+- The Android apps are signed with StreamFlix's key, and carry the one certificate every installed
+  StreamFlix has (SHA-256 `911ef3f7…80ac38`): Android refuses an update signed by any other key.
+- Every app carries the tag's version, and the Android apps are higher than the Latest release.
+- Every file is there: the plugin, both Android apps, the iPhone/iPad app, the Windows and Linux
+  installers with update files whose SHA-512 matches them, and the Mac apps.
+- Nothing private is inside ([audit-release.py](audit-release.py)): no key material, no access token, no
+  path in someone's user folder, no personal e-mail address. Words that must never appear can be added
+  as the Actions secret `AUDIT_PRIVATE_WORDS` (one per line): the check reports a hit by number only.
+- A live release is never changed: the builds attach only to pre-releases.
+
+The Actions the workflows use are pinned to exact commits, and the machines, Java, Node, Gradle and
+Xcode to exact versions, so a change on GitHub's side can't change a build unnoticed.
 
 ## How a release is made
 
 The branch `streamflix` keeps dx.bi's name and dx.bi's version lines in its sources, so that dx.bi's
 releases merge into it without a clash. A release is that branch with [brand.mjs](brand.mjs) run over
 it (the name, the pictures in [art/](art), the version), committed under a tag: the tag holds exactly
-the source the apps were built from. [release.mjs](release.mjs) does it, and needs no computer of
-anyone's: on GitHub, **Actions → Release StreamFlix → Run workflow** (the GitHub phone app has the
-same button) runs it, with "what's new" for the release page if you like
-([release.yml](../.github/workflows/release.yml)). It publishes the release with the plugin, then
-starts the builds that attach the apps: [android.yml](../.github/workflows/android.yml),
-[apple.yml](../.github/workflows/apple.yml) and [desktop.yml](../.github/workflows/desktop.yml). Each
-can also be run by hand for a tag, with "attach" off to only keep the files as an artifact. From a
-computer, the same:
+the source the apps were built from. [release.mjs](release.mjs) does it: Release StreamFlix
+([release.yml](../.github/workflows/release.yml)) runs it, then
+[ship.yml](../.github/workflows/ship.yml) calls [android.yml](../.github/workflows/android.yml),
+[apple.yml](../.github/workflows/apple.yml) and [desktop.yml](../.github/workflows/desktop.yml) and runs
+[check-release.sh](check-release.sh). Each build can also be run by hand for a tag, with "attach" off to
+only keep the files as an artifact. From a computer, the same:
 
 ```sh
-node streamflix/release.mjs                 # GitHub builds the apps
+node streamflix/release.mjs                 # GitHub builds, checks and ships the apps
 node streamflix/release.mjs --apks          # the Android apps are built and signed here
+node streamflix/release.mjs --hold          # built and checked, left a pre-release
 ```
 
 Versions are dx.bi's with StreamFlix's own count in the last part: dx.bi 2.38.4 gives 2.38.401,
-2.38.402 and so on; dx.bi 2.38.5 gives 2.38.501.
+2.38.402 and so on; dx.bi 2.38.5 gives 2.38.501. Each must be higher than the Latest release's.
 
 Android only installs an update signed with the same key as the app it replaces. For GitHub to build
 the Android apps, the key goes into the repository's secrets (Settings → Secrets and variables →
 Actions): `STREAMFLIX_KEYSTORE_B64` (the keystore file, base64-encoded) and
-`STREAMFLIX_KEYSTORE_PASSWORD` (alias `streamflix`). Without them the workflow builds nothing and the
-APKs are attached from a computer that has the key. android.yml also checks that the APKs carry the
-certificate every installed StreamFlix has (its `SIGNER`), and attaches nothing otherwise. The IPA
-and the desktop apps need no key.
+`STREAMFLIX_KEYSTORE_PASSWORD` (alias `streamflix`). Without them the workflow builds nothing. The IPA
+and the desktop apps need no key. **Never replace the key:** every installed Android app would then refuse
+all updates, and would have to be uninstalled (losing its sign-ins) to get StreamFlix again.
 
-GitHub switches a scheduled workflow off after sixty days in which nothing changed in the
-repository, and says so by email: switch Follow dx.bi back on under Actions when that happens.
+GitHub switches a scheduled workflow off after sixty days without activity in a public repository.
+Follow dx.bi keeps itself on (it re-enables itself, and adds an empty "Keep-alive" commit after fifty
+quiet days); if it is ever off anyway, switch it back on under Actions.
 
 ## What isn't here yet
 

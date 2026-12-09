@@ -1,20 +1,32 @@
 name: Desktop apps
 
-# Builds the Windows, Mac and Linux apps from a release's tag and attaches them to that release.
-# streamflix/release.mjs starts it for every release; it can also be started by hand from the
-# Actions tab, for every platform or only some ("only", like "mac-arm64" or "win-x64,linux-x64").
+# Builds the Windows, Mac and Linux apps from a release's tag. "Ship a release" (ship.yml) runs it for
+# every release; it can also be run by hand from the Actions tab, for every platform or only some
+# ("only", like "mac-arm64" or "win-x64,linux-x64"), where "attach" is off by default: the files are
+# then only kept as workflow artifacts. It attaches only to a release that is still a pre-release.
 # latest*.yml and the block maps are what the Windows and Linux apps update themselves from. The Mac
 # app isn't signed, so it can't update itself: Mac releases carry just the .dmg.
 on:
+  workflow_call:
+    inputs:
+      tag:
+        type: string
+        required: true
+      attach:
+        type: boolean
+        default: false
+      only:
+        type: string
+        default: ""
   workflow_dispatch:
     inputs:
       tag:
         description: "Release tag to build, like v2.38.418"
         required: true
       attach:
-        description: "Attach the files to that release"
+        description: "Attach the files to that release (only if it is still a pre-release)"
         type: boolean
-        default: true
+        default: false
       only:
         description: "Only these, comma-separated (win-x64, mac-x64, mac-arm64, linux-x64, linux-arm64); empty for all"
         default: ""
@@ -22,23 +34,32 @@ on:
 permissions:
   contents: write
 
-concurrency:
-  group: desktop-${{ inputs.tag }}-${{ inputs.only }}
-
 jobs:
   plan:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     outputs:
       matrix: ${{ steps.pick.outputs.matrix }}
     steps:
+      - name: Only to a pre-release
+        if: inputs.attach
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          pre=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isPrerelease --jq .isPrerelease 2>/dev/null || echo missing)
+          if [ "$pre" != "true" ]; then
+            echo "::error::$TAG is not a pre-release (it is: $pre). A live release is never changed: nothing will be built or attached."
+            exit 1
+          fi
+
       - id: pick
         env:
           ONLY: ${{ inputs.only }}
         run: |
           all='[
-            {"os":"ubuntu-latest","target":"linux","arch":"x64"},
+            {"os":"ubuntu-26.04","target":"linux","arch":"x64"},
             {"os":"ubuntu-24.04-arm","target":"linux","arch":"arm64"},
-            {"os":"windows-latest","target":"win","arch":"x64"},
+            {"os":"windows-2025","target":"win","arch":"x64"},
             {"os":"macos-15-intel","target":"mac","arch":"x64"},
             {"os":"macos-15","target":"mac","arch":"arm64"}
           ]'
@@ -60,13 +81,13 @@ jobs:
       run:
         working-directory: app
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ inputs.tag }}
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          node-version: 22
+          node-version: "22.23.5"
           cache: npm
           cache-dependency-path: app/package-lock.json
 
@@ -86,13 +107,26 @@ jobs:
           # macOS builds aren't signed: don't go looking for a certificate
           CSC_IDENTITY_AUTO_DISCOVERY: "false"
 
-      - name: Files to keep
+      - name: Check the files
         shell: bash
+        env:
+          VERSION_WANTED: ${{ inputs.tag }}
         run: |
-          if [ "${{ matrix.target }}" = "mac" ]; then rm -f release-builds/latest-mac.yml release-builds/*.blockmap; fi
-          ls -l release-builds/*.exe release-builds/*.dmg release-builds/*.AppImage release-builds/latest*.yml release-builds/*.blockmap 2>/dev/null || true
+          cd release-builds
+          if [ "${{ matrix.target }}" = "mac" ]; then rm -f latest-mac.yml *.blockmap; fi
+          ls -l *.exe *.dmg *.AppImage latest*.yml *.blockmap 2>/dev/null || true
+          want=${VERSION_WANTED#v}
+          for y in latest*.yml; do
+            [ -e "$y" ] || continue
+            v=$(sed -n 's/^version: *//p' "$y" | tr -d "'\"\r")
+            p=$(sed -n 's/^path: *//p' "$y" | tr -d "'\"\r")
+            if [ "$v" != "$want" ] || [ ! -s "$p" ]; then
+              echo "::error::$y says version '$v' and file '$p'; wanted $want and a file that exists. Nothing was attached."
+              exit 1
+            fi
+          done
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: streamflix-desktop-${{ matrix.target }}-${{ matrix.arch }}-${{ inputs.tag }}
           path: |

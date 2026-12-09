@@ -1,0 +1,3 @@
+# Known harmless hits of audit-release.py: one per line, a user-folder name or an exact match, any case.
+# alexkim: the build folder of MPVKit (the iPad app's video library) on its author's Mac, inside the library.
+alexkim

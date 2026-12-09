@@ -1,18 +1,28 @@
 name: Release StreamFlix
 
-# Publishes a StreamFlix release of the streamflix branch as it stands, from GitHub alone: Actions >
-# Release StreamFlix > Run workflow (on github.com or in the GitHub phone app). streamflix/release.mjs
-# brands the branch, tags it vX.Y.N, publishes the release with the plugin, and starts the builds that
-# attach the apps: Android (signed with StreamFlix's key), iPhone/iPad, Windows, Mac and Linux. The
-# installed apps then find the new release by themselves.
+# Publishes a StreamFlix release from GitHub alone: Actions > Release StreamFlix > Run workflow (on
+# github.com, also in a phone's browser). streamflix/release.mjs brands the streamflix branch, tags it
+# vX.Y.N and publishes it as a pre-release; "Ship a release" (ship.yml) then builds every app, checks
+# the whole release, and only then makes it the Latest release, the one the installed apps update to.
+#
+# Going back after a bad release: run this with "back to" set to the last good release (like
+# v2.38.418). Its code is released again under a new, higher version (Android never installs a lower
+# one), through the same build and checks. The branch itself is left as it is, for the fix.
 on:
   workflow_dispatch:
     inputs:
       notes:
         description: "What's new, for the release page (optional)"
         default: ""
+      back_to:
+        description: "Going back? The good release whose code to publish again, like v2.38.418 (empty: the branch as it is)"
+        default: ""
+      hold:
+        description: "Build and check it, but don't make it Latest yet"
+        type: boolean
+        default: false
       dry:
-        description: "Rehearse only: brand and tag in the runner, publish nothing"
+        description: "Rehearse only: brand and tag inside the runner, publish nothing"
         type: boolean
         default: false
 
@@ -25,23 +35,62 @@ concurrency:
 
 jobs:
   release:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: streamflix
           fetch-depth: 0
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          node-version: 22
+          node-version: "22.23.5"
+
+      - name: Going back to an earlier release's code
+        if: inputs.back_to != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BACK_TO: ${{ inputs.back_to }}
+        run: |
+          set -euo pipefail
+          git fetch -q --tags origin
+          if ! git rev-parse -q --verify "refs/tags/$BACK_TO" >/dev/null || [ "$(git log -1 --format=%s "$BACK_TO")" != "StreamFlix ${BACK_TO#v}" ]; then
+            echo "::error::$BACK_TO is not a StreamFlix release tag."
+            exit 1
+          fi
+          # A release's tag is the branch at that time plus one commit (brand.mjs's work): its parent is the code
+          code=$(git rev-parse "$BACK_TO^1")
+          git merge-base --is-ancestor "$code" origin/streamflix || { echo "::error::$BACK_TO wasn't made from the streamflix branch."; exit 1; }
+          # Today's release tooling over that code, so the release goes through today's checks
+          tools=$(mktemp -d)
+          cp streamflix/release.mjs "$tools/"
+          git checkout -q --detach "$code"
+          cp "$tools/release.mjs" streamflix/release.mjs
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if ! git diff --quiet; then
+            git commit -q -am "Release tooling of today, to publish the code of $BACK_TO again"
+          fi
+          # Numbered above the live release: as if dx.bi were the live release's dx.bi
+          live=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          IFS=. read -r a b n <<<"${live#v}"
+          echo "BASE=$a.$b.$((n / 100))" >> "$GITHUB_ENV"
+          echo "Publishing the code of $BACK_TO again, above the live $live." | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Release
         env:
           GH_TOKEN: ${{ github.token }}
           NOTES: ${{ inputs.notes }}
+          BACK_TO: ${{ inputs.back_to }}
         run: |
           args=(--ci --remote origin)
-          if [ -n "$NOTES" ]; then args+=(--notes "$NOTES"); fi
+          notes="$NOTES"
+          if [ -n "$BACK_TO" ]; then
+            args+=(--base "$BASE")
+            notes="The code of $BACK_TO again, under a new version so every app takes it.${notes:+ $notes}"
+          fi
+          if [ -n "$notes" ]; then args+=(--notes "$notes"); fi
+          if [ "${{ inputs.hold }}" = "true" ]; then args+=(--hold); fi
           if [ "${{ inputs.dry }}" = "true" ]; then args+=(--dry); fi
           node streamflix/release.mjs "${args[@]}"
