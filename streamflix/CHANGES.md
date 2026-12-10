@@ -4,6 +4,18 @@ StreamFlix is [dx.bi](https://github.com/notdxbi/dxbi-stremio) with the changes 
 changes are in [CHANGELOG.md](../CHANGELOG.md). The entries here were written while the build was
 still called "dx.bi, Simkl build", newest first; StreamFlix's own releases are above them.
 
+## StreamFlix 2.38.1101
+
+dx.bi 2.38.11 (its changes since 2.38.4 are in [CHANGELOG.md](../CHANGELOG.md)), merged by hand: some of
+them clashed with StreamFlix's own. The TV app, phones, tablets, the iPad and the desktop apps.
+
+- **Report a problem, on GitHub.** On phones, tablets and the iPad, Profile → **Report a problem** opens a new issue on StreamFlix's GitHub page with the app's version and the device filled in; say what went wrong there (a free GitHub account is needed). Nothing is sent from the app. The TV and the computer still have none.
+- **Phone posters:** StreamFlix's Poster size setting still decides how big they are (its usual size already gives the two and three-quarter posters across that dx.bi 2.38.9 moved to). dx.bi's wider gaps, rounder corners, bigger row headings and SEE ALL are in.
+- **A stream that drops out near the end:** StreamFlix already starts a stream again from where it stopped; that stays. dx.bi's new rule is added to it: when it still fails in the last minute and a half (the credits), the episode counts as watched and Up Next carries on, instead of an error.
+- **dx.bi's settings page in Stremio's new Settings** (dx.bi 2.38.5 and 2.38.8) is in for the browser and Stremio Enhanced. The TV keeps StreamFlix's own group in that menu (it has had one since the first StreamFlix), so it isn't there twice.
+- **"Keep viewers the same on every device" is off until you turn it on** (dx.bi 2.38.6). It sends your Stremio login key to dx.bi's sync server to know whose viewers they are, so it's now your choice. It is switched off once on every device by this update: with two or more viewers, turn it back on (StreamFlix settings → Browsing & library) on each device that should share them.
+- From dx.bi as well: **Continue with Facebook** to sign in on phones and the iPad, and a Facebook sign-in that waits 5 minutes elsewhere (2.38.10); **stream filters that really hide** 4K, HDR and the rest (2.38.11); **one clock** in the player (2.38.11); Samsung's swipe gestures working on the first swipe (2.38.7); long Settings lists that follow the remote (2.38.7); Customise Home that opens once with a Fire TV remote (2.38.5); no second billboard on Home (2.38.5); scrollbars you can see (2.38.5).
+
 ## StreamFlix 2.38.418
 
 The TV app, phones, tablets, the iPad and the desktop apps.

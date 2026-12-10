@@ -136,10 +136,17 @@ struct AccountView: View {
                     NavigationLink { DxbiSettingsView() } label: { Label("dx.bi Settings", systemImage: "slider.horizontal.3") }
                     NavigationLink { PlaybackSettingsView() } label: { Label("Playback", systemImage: "play.rectangle.fill") }
                 }
-                // (only where reports have somewhere to go)
+                // (only where reports have somewhere to go: StreamFlix is built with no report relay, and
+                // there a problem goes to its GitHub issues)
                 if stremio.canReport {
                     Section {
                         NavigationLink { ReportView() } label: { Label("Report a Problem", systemImage: "exclamationmark.bubble.fill") }
+                    }
+                } else if let newIssue {
+                    Section {
+                        Link(destination: newIssue) { Label("Report a Problem", systemImage: "exclamationmark.bubble.fill") }
+                    } footer: {
+                        Text("Opens dx.bi's issues on GitHub, with this app's version filled in.")
                     }
                 }
                 Section {
@@ -164,6 +171,20 @@ struct AccountView: View {
                 ToolbarItem(placement: .confirmationAction) { Button("Done", systemImage: "checkmark") { dismiss() } }
             }
         }
+    }
+
+    /**
+     * Report a Problem in StreamFlix (built with no report relay): a new issue on the GitHub repository
+     * the app was built from and updates from (Updates.repo), opened in Safari with the app's version,
+     * iOS's and the device's model filled in. Nothing is sent from the app: what went wrong is typed on GitHub.
+     */
+    private var newIssue: URL? {
+        let os = ProcessInfo.processInfo.operatingSystemVersion
+        let about = "dx.bi \(Page.version) (iPhone/iPad app) · iOS \(os.majorVersion).\(os.minorVersion).\(os.patchVersion) · \(Page.model)"
+        let body = "**What went wrong**\n\n\n**What you were doing** (the title, the screen, the stream)\n\n\n---\n\(about)\n"
+        var page = URLComponents(string: "https://github.com/\(Updates.repo)/issues/new")
+        page?.queryItems = [URLQueryItem(name: "body", value: body)]
+        return page?.url
     }
 }
 

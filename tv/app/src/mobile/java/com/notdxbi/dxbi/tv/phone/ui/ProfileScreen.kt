@@ -129,6 +129,7 @@ fun ProfileScreen(
         item {
             // (Report a problem only where reports have somewhere to go)
             val canReport by androidx.compose.runtime.produceState(false) { value = stremio.canReport() }
+            val context = LocalContext.current
             Column(Modifier.padding(top = 6.dp)) {
                 Line(Icons.Filled.VideoLibrary, "Library", "Everything you've added or watched", onClick = onLibrary)
                 Line(Icons.Filled.Download, "Downloads", "Films and episodes saved to watch offline", onClick = onDownloads)
@@ -137,7 +138,9 @@ fun ProfileScreen(
                 Line(Icons.Filled.Tune, "Customise Home", "Order and hide Home's rows", onClick = onCustomiseHome)
                 Line(Icons.Filled.Settings, "dx.bi settings", "Rows, reviews, skipping, watch party and more", onClick = onSettings)
                 Line(Icons.Filled.Subtitles, "Playback & subtitles", "Languages, subtitles, next episode, streaming server", onClick = onStremioSettings)
+                // (StreamFlix is built with no report relay: there a problem goes to its GitHub issues)
                 if (canReport) Line(Icons.Filled.BugReport, "Report a problem", "Tell dx.bi's developer what went wrong") { reporting = true }
+                else Line(Icons.Filled.BugReport, "Report a problem", "Opens dx.bi's issues on GitHub, with this app's version filled in") { reportOnGitHub(context) }
                 // (signing out of a guest session goes back to the sign-in screen)
                 if (account?.signedIn == true) Line(Icons.AutoMirrored.Filled.ExitToApp, "Sign out", account?.email) { stremio.signOut() }
                 else Line(Icons.AutoMirrored.Filled.ExitToApp, "Sign in", "Your library, progress and addons on every device") { stremio.signOut() }
@@ -349,4 +352,17 @@ fun SignInScreen(stremio: Stremio) {
             Text("Continue without an account", color = Dx.Faint)
         }
     }
+}
+
+/**
+ * Report a problem in StreamFlix (built with no report relay): a new issue on the GitHub repository
+ * the app was built from and updates from (BuildConfig.UPDATE_REPO), opened in the browser with the
+ * app's version, Android's and the phone's model filled in. Nothing is sent from the app: what went
+ * wrong is typed on GitHub.
+ */
+private fun reportOnGitHub(context: android.content.Context) {
+    val about = "dx.bi ${com.notdxbi.dxbi.tv.BuildConfigVersion.name(context)} (phone app) · Android ${android.os.Build.VERSION.RELEASE} · ${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}"
+    val body = "**What went wrong**\n\n\n**What you were doing** (the title, the screen, the stream)\n\n\n---\n$about\n"
+    val page = "https://github.com/${com.notdxbi.dxbi.tv.BuildConfig.UPDATE_REPO}/issues/new?body=${Uri.encode(body)}"
+    try { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(page))) } catch (_: Exception) { /* no browser */ }
 }

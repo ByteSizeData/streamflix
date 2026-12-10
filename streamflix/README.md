@@ -30,6 +30,10 @@ What you watch and where it comes from is your responsibility: follow the laws w
 Then sign in to Stremio in the app, or add your addons to it. Nothing of that is in the app file:
 sign-ins, addons and keys are typed on the device and stay there.
 
+Something not working? Say so in this repository's [issues](https://github.com/ByteSizeData/streamflix/issues),
+not to dx.bi. In the phone and iPad apps, Profile → **Report a problem** opens a new issue with the
+app's version and the device filled in (it needs a free GitHub account; nothing is sent from the app).
+
 ## How it keeps itself current
 
 1. **Stremio itself** is never out of date: the apps run Stremio's own web app, which updates on its
@@ -131,6 +135,6 @@ quiet days); if it is ever off anyway, switch it back on under Actions.
 
 ## What isn't here yet
 
-- "Report a problem" in the phone apps still describes dx.bi's Discord. Problems with StreamFlix
-  belong in this repository's issues, not with dx.bi.
 - The iPad uses the iPhone app's screens, as dx.bi's does.
+- The TV and the computer have no "Report a problem": problems from them go to this repository's
+  issues by hand.
