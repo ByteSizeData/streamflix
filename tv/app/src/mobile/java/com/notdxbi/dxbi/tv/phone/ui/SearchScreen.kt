@@ -148,7 +148,7 @@ private fun SearchHints() {
     }
 }
 
-/** Posters three to a row, with more fetched as the end comes near */
+/** Posters as many to a row as fit at the viewer's poster size (gridPosterWidth), 10dp apart as in dxbi.zip's phone grid, with more fetched as the end comes near */
 @Composable
 fun PosterGrid(items: List<Title>, loading: Boolean, header: String? = null, onEnd: (() -> Unit)? = null, onOpen: (Title) -> Unit) {
     val grid = rememberLazyGridState()
@@ -158,8 +158,8 @@ fun PosterGrid(items: List<Title>, loading: Boolean, header: String? = null, onE
         state = grid,
         columns = GridCells.Adaptive(gridPosterWidth()),
         contentPadding = PaddingValues(Gutter, 4.dp, Gutter, 24.dp + LocalBarSpace.current),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
         header?.let { item(span = { GridItemSpan(maxLineSpan) }) { Text(it, style = MaterialTheme.typography.titleMedium, color = Dx.Text, modifier = Modifier.padding(vertical = 6.dp)) } }
         items(items, key = { "${it.type}:${it.id}" }) { t ->

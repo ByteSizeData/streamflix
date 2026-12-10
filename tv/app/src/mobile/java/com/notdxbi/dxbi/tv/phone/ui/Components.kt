@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -42,6 +43,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -54,14 +56,20 @@ import com.notdxbi.dxbi.tv.phone.Badge
 import com.notdxbi.dxbi.tv.phone.Posters
 import com.notdxbi.dxbi.tv.phone.Title
 
-val PosterWidth = 112.dp
 val Gutter = 16.dp
+
+/**
+ * The space between posters in a row and their corners, as dx.bi has them (2.38.9: matched to dxbi.zip
+ * and Stremio's own phone app). How wide a poster is stays the viewer's choice: posterWidth().
+ */
+val PosterGap = 14.dp
+val PosterShape = RoundedCornerShape(10.dp)
 
 /** A poster's width in rows: dx.bi settings → Poster size (and bigger again on a tablet) */
 @Composable
 fun posterWidth(): Dp {
     val look by Posters.look.collectAsState()
-    val tablet = androidx.compose.ui.platform.LocalConfiguration.current.smallestScreenWidthDp >= 600
+    val tablet = LocalConfiguration.current.smallestScreenWidthDp >= 600
     val base = when (look.size) {
         "standard" -> 112f
         "larger" -> 160f
@@ -78,7 +86,7 @@ fun posterWidth(): Dp {
 @Composable
 fun gridPosterWidth(): Dp {
     val look by Posters.look.collectAsState()
-    val tablet = androidx.compose.ui.platform.LocalConfiguration.current.smallestScreenWidthDp >= 600
+    val tablet = LocalConfiguration.current.smallestScreenWidthDp >= 600
     val base = when (look.size) {
         "standard" -> 96f
         "larger" -> 150f
@@ -174,7 +182,7 @@ fun Modifier.shimmer(): Modifier {
 
 /** A title's art, or its name on a dark card while there's none (or it hasn't loaded) */
 @Composable
-fun Art(url: String?, name: String, modifier: Modifier, shape: RoundedCornerShape = RoundedCornerShape(6.dp)) {
+fun Art(url: String?, name: String, modifier: Modifier, shape: RoundedCornerShape = PosterShape) {
     // (no artwork: the name on a soft card, set like a title rather than a missing image)
     Box(modifier.clip(shape).background(androidx.compose.ui.graphics.Brush.verticalGradient(listOf(Dx.Raised, Dx.Surface))), contentAlignment = Alignment.Center) {
         Text(
@@ -211,7 +219,7 @@ fun PosterCard(title: Title, width: Dp = posterWidth(), onLongClick: (() -> Unit
 
 @Composable
 fun PosterPlaceholder(width: Dp = posterWidth()) {
-    Box(Modifier.width(width).aspectRatio(2f / 3f).clip(RoundedCornerShape(6.dp)).shimmer())
+    Box(Modifier.width(width).aspectRatio(2f / 3f).clip(PosterShape).shimmer())
 }
 
 /** A thin progress line, the way streaming apps show how far into something you are */
@@ -222,17 +230,20 @@ fun ProgressLine(progress: Float, modifier: Modifier = Modifier) {
     }
 }
 
-/** A Home row's heading, with See All when there's more */
+/** A Home row's heading, with See All when there's more (big enough to hit, as in Stremio's phone app) */
 @Composable
 fun RowHeader(title: String, onMore: (() -> Unit)? = null) {
     Row(
-        Modifier.fillMaxWidth().padding(start = Gutter, end = 8.dp, bottom = 8.dp).then(
+        Modifier.fillMaxWidth().heightIn(min = 44.dp).then(
             if (onMore != null) Modifier.combinedClickableCompat(onMore) else Modifier,
-        ),
+        ).padding(start = Gutter, end = 8.dp, bottom = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(title, style = MaterialTheme.typography.titleMedium, color = Dx.Text, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-        if (onMore != null) Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = "See all", tint = Dx.Muted)
+        Text(title, style = MaterialTheme.typography.titleLarge, color = Dx.Text, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+        if (onMore != null) {
+            Text("SEE ALL", style = MaterialTheme.typography.labelLarge, color = Dx.Muted, modifier = Modifier.padding(start = 12.dp))
+            Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = "See all", tint = Dx.Muted)
+        }
     }
 }
 
@@ -242,9 +253,9 @@ private fun Modifier.combinedClickableCompat(onClick: () -> Unit) = this.combine
 /** A titled row of posters, or placeholders while it loads */
 @Composable
 fun PosterRow(title: String, items: List<Title>, loading: Boolean = false, onMore: (() -> Unit)? = null, onLongClick: ((Title) -> Unit)? = null, onOpen: (Title) -> Unit) {
-    Column(Modifier.padding(bottom = 16.dp)) {
+    Column(Modifier.padding(bottom = 26.dp)) {
         RowHeader(title, onMore)
-        LazyRow(contentPadding = PaddingValues(horizontal = Gutter), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        LazyRow(contentPadding = PaddingValues(horizontal = Gutter), horizontalArrangement = Arrangement.spacedBy(PosterGap)) {
             if (items.isEmpty() && loading) items(5) { PosterPlaceholder() }
             items(items, key = { "${it.type}:${it.id}" }) { t ->
                 PosterCard(t, onLongClick = onLongClick?.let { { it(t) } }) { onOpen(t) }

@@ -72,11 +72,27 @@
     --color-placeholder-background: rgba(255, 255, 255, 0.04);
 }
 
+/* Stremio's newer colour variables (its colour themes write them on :root at run time, after this
+   sheet: html:root outranks them). Its purple showed on the Interface zoom slider, radio buttons,
+   the avatar ring and selected filters. */
+html:root {
+    --accent-color: var(--dx-accent);
+    --accent-background-color: var(--dx-accent);
+    --background-color-primary: var(--dx-bg);
+    --background-color-secondary: var(--dx-surface-2);
+    --modal-background-color: var(--dx-surface);
+    --overlay-background-color: rgba(0, 0, 0, 0.65);
+    --drop-shadow-color: rgba(0, 0, 0, 0.6);
+}
+
 @media (max-width: 2200px) { :root { --dx-cols: 7; --dx-wide-cols: 4.6; } }
 @media (max-width: 1800px) { :root { --dx-cols: 6; --dx-wide-cols: 4.2; } }
 @media (max-width: 1400px) { :root { --dx-cols: 5; --dx-wide-cols: 3.6; } }
 @media (max-width: 1050px) { :root { --dx-cols: 4; --dx-wide-cols: 2.6; } }
 @media (min-width: 2201px) { :root { --dx-cols: 8; --dx-wide-cols: 5.4; } }
+/* Phones held upright: ~2.7 posters across (dxbi.zip's ~140px phone cards, Stremio's own phone
+   app), big enough to aim a thumb at; four across left them ~75px wide */
+@media only screen and (max-width: 640px) and (orientation: portrait) { :root { --dx-cols: 2.7; --dx-wide-cols: 1.6; } }
 
 /* POSTER SIZE (dx.bi settings → Poster size): fewer, bigger posters to a row and a grid */
 :root[data-dx-size="large"] { --dx-size: 0.84; }
@@ -105,9 +121,11 @@ html body {
     color: #fff;
 }
 
+/* Thin, but a thumb you can see and drag (at 14% white the stream list's scrollbar was all but
+   invisible: "no bar to drag when choosing servers") */
 * {
     scrollbar-width: thin;
-    scrollbar-color: rgba(255, 255, 255, 0.14) transparent;
+    scrollbar-color: rgba(255, 255, 255, 0.32) transparent;
 }
 
 ::-webkit-scrollbar {
@@ -116,7 +134,7 @@ html body {
 }
 
 ::-webkit-scrollbar-thumb {
-    background: rgba(255, 255, 255, 0.14);
+    background: rgba(255, 255, 255, 0.32);
     border-radius: 8px;
 }
 
@@ -2752,6 +2770,12 @@ html[data-dx-lite] .dx-hero-dot.is-active::after {
    ===================================================================== */
 
 /* Top bar: just a large back arrow (title moves to the bottom when the plugin is on) */
+/* Stremio 6.2 has its own player clock (Settings, Player, "Show clock"): with dx.bi's clock on too,
+   two clocks stacked in the corner. dx.bi's also says when the video ends, so Stremio's steps aside */
+#app [class*="player-container"]:has(.dx-clock) [class*="player-clock-"] {
+    display: none !important;
+}
+
 #app [class*="player-container"] [class*="nav-bar-layer"] {
     background: linear-gradient(180deg, rgba(0, 0, 0, 0.7) 0%, transparent 100%) !important;
     height: 7rem;
@@ -4531,8 +4555,9 @@ html:not(.dx-tv) #app [data-dx-best] .dxv-best::before {
 }
 
 /* Stremio's title page from November 2026: streams sit in addon groups inside a panel. The same
-   clean rows, and while sorted the groups run as one list (their headings hidden) */
-#app section[class*="streams-"] [class*="group-"] > [data-dxv] {
+   clean rows, and while sorted the groups run as one list (their headings hidden).
+   Filtered rows must keep the group's display: none even after clean rows are added. */
+#app section[class*="streams-"] [class*="group-"] > [data-dxv]:not([data-dx-hide]) {
     position: relative;
     margin: 0;
     padding: 0.9rem 1.1rem !important;

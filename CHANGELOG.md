@@ -1,5 +1,42 @@
 # Changelog
 
+## 2.38.11
+
+- **Stream filters hide what they should.** With clean stream rows on, picking 1080p updated the count ("12 of 22") but 4K, HDR and Dolby Vision streams stayed in the list on Stremio's grouped stream panel. Filtered streams now really disappear, for every filter (quality, source, provider, language, HDR, cached). Thanks to 2rakam9harf for the fix and its test (#135).
+- **One clock in the player.** Stremio 6.2 added its own player clock (Settings, Player). With dx.bi's clock on as well, two clocks stacked in the corner; Stremio's now steps aside while dx.bi's (which also says when the video ends) is on.
+
+## 2.38.10
+
+- **Sign in with Facebook.** Stremio accounts made with Facebook have no password, so they couldn't sign in to the phone apps: the Android and iPhone sign-in screens only asked for an email and password. Both now have **Continue with Facebook**. It opens Facebook in your browser; sign in there, come back to dx.bi, and you're signed in. On Stremio's own sign-in page (desktop app, TV app, plugin), the Facebook button now waits 5 minutes for you to finish in the browser instead of 25 seconds, says what it's waiting for, and has a Cancel button.
+
+## 2.38.9
+
+- **Phones: bigger posters that are easier to tap.** Held upright, a phone showed four posters across each row, each only about as wide as a thumb, so it was easy to open the wrong title. Rows now show about two and three-quarter posters across, as in Stremio's own phone app and on dxbi.zip, and Continue Watching cards are bigger too. This applies to the phone app, to the TV app on a phone, and to dx.bi in a phone's browser.
+- **Phone app: clearer row headings.** Row titles are larger, with a "SEE ALL" link that's easier to hit. The Discover and search grids keep three posters across, with a little more space between them and rounder corners.
+
+## 2.38.8
+
+- **Stremio Enhanced: dx.bi's settings are back.** Stremio's redesigned Settings has no room for Stremio Enhanced's Themes/Plugins section, so plugin users had no way to change dx.bi's options. dx.bi now adds its own "dx.bi" page to Settings there, as it does on TVs and in browsers, saved by Stremio Enhanced. (Themes and plugins themselves can still be added in Enhanced's themes and plugins folders.)
+
+## 2.38.7
+
+- **TV remotes: long lists in Settings no longer seem stuck.** In Settings → Player → Default Subtitles Language (and other long pick lists), the selection moved down the list but the list didn't scroll with it, so it looked frozen; quick or held presses could also count as one. The list now follows the selection and every press counts.
+- **Samsung phones: Home and Back gestures work on the first swipe (#128).** The phone app hid the navigation bar, so with Samsung's "Swipe from bottom" gestures the first swipe only brought the bar back. The navigation bar now stays visible under the app (the status bar stays hidden), and dx.bi's screens end just above it.
+- **Stremio's latest web update, checked on every platform.** Stremio's new build (335a597) adds an Interface zoom slider, account import for Profiles and subtitle auto-sync. dx.bi works with it on desktop, phones, TVs and in the browser; its new sliders, radio buttons and avatar rings now use dx.bi's colour instead of Stremio's purple.
+- **Desktop: the Discord status offer fits narrow windows.** In a window under ~700 px wide (a tiled or half-screen window) its text ran one word to a line; it now uses the window's width and puts its buttons under the text when needed.
+
+## 2.38.6
+
+- **Syncing viewers across devices is now off unless you turn it on.** To know which Stremio account your viewers belong to, sync sends your Stremio login key to dx.bi's sync server, which asks Stremio's own API whose it is. The key is never saved, but it does leave your device, so it's now your choice: Settings → Browsing & library → Keep viewers the same on every device. It's switched off once for everyone after this update, so if you used it, turn it back on on each device. Turning it on explains what is sent first (thanks to REVENGE977 for raising it).
+
+## 2.38.5
+
+- **dx.bi's settings are back on TVs and in the browser version.** Stremio redesigned its Settings page into a menu of pages, and dx.bi's section had nowhere to go, so on TVs and in browsers it simply vanished. dx.bi now has its own "dx.bi" entry at the top of that menu: on a TV it holds dx.bi settings, Who's watching, Customise Home, the streaming server, Report a problem and Support; in a browser, all of dx.bi's options.
+- **The remote works in Customise Home again (Fire TV).** OK on a remote can arrive twice, which opened Customise Home twice; the copy left underneath then caught every key press, so nothing moved. It now opens once, and a leftover copy can't take the remote.
+- **No more two big screens on Home.** Stremio added its own billboard (Settings → Interface → Show Spotlight), which appeared under dx.bi's. With dx.bi's billboard on, Stremio's is hidden; switch dx.bi's off to use Stremio's.
+- **Phones and TVs: a stream that drops out no longer throws you out of the episode.** When a file host stops answering for a while (pixeldrain did, near the end of episodes), the player now picks the stream up again where it stopped instead of closing. If it still can't in the last minute and a half (the credits), the episode counts as finished and Up Next carries on.
+- **Scrollbars you can see and grab.** They were so faint that the stream list looked like it had none.
+
 ## 2.38.4
 
 - **Phones: open a stream in another app when dx.bi's player can't play it.** Some files use formats dx.bi's player can't handle. Instead of closing with a short message, it now asks whether to open the stream in VLC, mpv or MX Player, which often can, or to pick another stream (#122).

@@ -447,6 +447,16 @@ class PlayerActivity : AppCompatActivity() {
             override fun onPlayerError(error: PlaybackException) {
                 Diary.note("player error at ${exo.currentPosition / 1000} s: ${error.errorCodeName}, ${error.cause?.javaClass?.simpleName}: ${error.cause?.message?.take(300)}, memory ${Diary.memory()}")
                 if (again(exo, error)) return
+                // (dx.bi 2.38.5) A file host that still drops the connection in the end credits (pixeldrain
+                // did, 50 s before the end), once again() has given up: that's the end of the episode, not
+                // an error, and Up Next carries on
+                if (!torrent && dropped(error)) {
+                    val length = durationOf(exo)
+                    if (length > 600_000 && exo.currentPosition >= length - 90_000) {
+                        finishWith(ended = true, next = upNextSeconds > 0 && !upNextDismissed, positionMs = length, durationMs = length)
+                        return
+                    }
+                }
                 lastError = (if (torrent) TorrentEngine.failed() else null) ?: describe(error)
                 // A phone: a format this player can't handle may play in another app. Handed on, it
                 // closes without an error (the page would otherwise move on to another stream)
@@ -1036,6 +1046,15 @@ class PlayerActivity : AppCompatActivity() {
             else -> MimeTypes.APPLICATION_SUBRIP
         }
     }
+
+    /** The connection broke or the server went quiet: the same stream may well carry on */
+    private fun dropped(error: PlaybackException): Boolean = error.errorCode in setOf(
+        PlaybackException.ERROR_CODE_IO_UNSPECIFIED,
+        PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
+        PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT,
+        PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE,
+        PlaybackException.ERROR_CODE_TIMEOUT,
+    )
 
     /** Errors about the file itself (its format or codecs), not the connection: another player may manage */
     private fun cantHandle(error: PlaybackException): Boolean = error.errorCode in setOf(
