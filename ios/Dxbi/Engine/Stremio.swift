@@ -10,7 +10,7 @@ import UIKit
 @Observable
 final class Stremio {
 
-    /** Where the app's next stream goes: dx.bi's player, another app (Infuse, VLC…), or Downloads */
+    /** Where the app's next stream goes: StreamFlix's player, another app (Infuse, VLC…), or Downloads */
     enum Target { case player, otherApp, download }
 
     @ObservationIgnored let page = Page()
@@ -125,7 +125,7 @@ final class Stremio {
             rows = layout.arrange(allRows)
         case "continue_watching_preview":
             continueWatching = Continue.list(data)
-            // the library changing (watched something, added to the list, another device) changes dx.bi's rows
+            // the library changing (watched something, added to the list, another device) changes StreamFlix's rows
             let sig = Json.encode(data)
             if lastContinue != nil, sig != lastContinue, ready { refreshExtras() }
             lastContinue = sig
@@ -160,7 +160,7 @@ final class Stremio {
         do {
             return try await page.call(op, args, timeout: timeout)
         } catch {
-            print("[dx.bi] \(op) failed: \(error.localizedDescription)")
+            print("[StreamFlix] \(op) failed: \(error.localizedDescription)")
             return nil
         }
     }
@@ -278,7 +278,7 @@ final class Stremio {
         Posters.shared.scores = all
     }
 
-    // MARK: - Discover anime: the big anime sites' lists (dx.bi's animeDiscover)
+    // MARK: - Discover anime: the big anime sites' lists (StreamFlix's animeDiscover)
 
     /** Home's Anime: the first page of each of AnimeSource.home, by "source/list" */
     var animeHome: [String: AnimePage] = [:]
@@ -319,7 +319,7 @@ final class Stremio {
         }
     }
 
-    // MARK: - Simkl: the Simkl screen's data (dx.bi's simklBrowse)
+    // MARK: - Simkl: the Simkl screen's data (StreamFlix's simklBrowse)
 
     /** What the Simkl screen offers and whether Simkl is connected, as the page last said */
     var simklMeta = SimklMeta()
@@ -488,12 +488,12 @@ final class Stremio {
 
     func removeFromContinue(_ id: String) { Task { await ask("dismiss", ["id": id]) } }
 
-    /** The open title's streams, described by dx.bi, with Just press Play's pick */
+    /** The open title's streams, described by StreamFlix, with Just press Play's pick */
     func streams() async -> StreamChoices? {
         (await dx("phone.streams") as? JSON).map(StreamChoices.init)
     }
 
-    /** Plays one of [streams] (dx.bi keeps the next best ready in case it won't play) */
+    /** Plays one of [streams] (StreamFlix keeps the next best ready in case it won't play) */
     func play(_ option: StreamOption, in target: Target = .player) {
         // Play on TV: while a TV is chosen it plays there. The TV is sent Stremio's link to the stream
         // and plays it itself (TvRemote), so nothing opens here
@@ -616,12 +616,12 @@ final class Stremio {
 
     /**
      * Signs in with Facebook (accounts made with Facebook have no password), Stremio's own way:
-     * [open] shows strem.io's Facebook page in Safari, and dx.bi asks strem.io every 2 seconds, for
+     * [open] shows strem.io's Facebook page in Safari, and StreamFlix asks strem.io every 2 seconds, for
      * 5 minutes, whether it's done. nil when it worked, else what went wrong
      */
     func signInFacebook(open: (URL) -> Void) async -> String? {
         guard let link = await ask("facebookLink") as? JSON, let url = URL(string: link.string("url")) else {
-            return "dx.bi couldn't connect. Check your connection and try again."
+            return "StreamFlix couldn't connect. Check your connection and try again."
         }
         open(url)
         for _ in 0..<150 {
@@ -703,7 +703,7 @@ final class Stremio {
         }
     }
 
-    // MARK: - Watch party (dx.bi's own: end-to-end encrypted, everyone streams from their own addons)
+    // MARK: - Watch party (StreamFlix's own: end-to-end encrypted, everyone streams from their own addons)
 
     func party() async -> JSON? { await dx("phone.party.state") as? JSON }
 
@@ -768,7 +768,7 @@ final class Stremio {
         setWatched(video: video, true)
     }
 
-    /** The cast with their photos (TMDB, with a key in dx.bi settings), or nil */
+    /** The cast with their photos (TMDB, with a key in StreamFlix settings), or nil */
     func cast(_ type: String, _ imdb: String, names: [JSON]) async -> [JSON]? {
         (await ask("dx", ["method": "phone.cast", "args": [type, imdb, names]], timeout: 25) as? [Any])?.compactMap { $0 as? JSON }
     }
@@ -779,7 +779,7 @@ final class Stremio {
     func searchFor(_ text: String) { pendingSearch = text }
 
     /**
-     * Report a problem, as dx.bi does everywhere: what they typed, with dx.bi's version, the phone,
+     * Report a problem, as StreamFlix does everywhere: what they typed, with StreamFlix's version, the phone,
      * settings, addon names and recent errors (no passwords, keys or stream links). The report's code
      * to post in dx.bi's Discord, or what went wrong
      */
@@ -809,7 +809,7 @@ final class Stremio {
         Task { await ask("videoWatched", ["id": id, "value": watched, "upTo": upTo]) }
     }
 
-    /** Your stats (dx.bi's Watch stats), or nil when they're switched off */
+    /** Your stats (StreamFlix's Watch stats), or nil when they're switched off */
     func stats() async -> JSON? { await dx("phone.stats") as? JSON }
 
     func progress(position: Double, duration: Double, paused: Bool) {

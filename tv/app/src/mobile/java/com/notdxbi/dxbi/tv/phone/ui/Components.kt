@@ -59,13 +59,13 @@ import com.notdxbi.dxbi.tv.phone.Title
 val Gutter = 16.dp
 
 /**
- * The space between posters in a row and their corners, as dx.bi has them (2.38.9: matched to dxbi.zip
+ * The space between posters in a row and their corners, as StreamFlix has them (2.38.9: matched to dxbi.zip
  * and Stremio's own phone app). How wide a poster is stays the viewer's choice: posterWidth().
  */
 val PosterGap = 14.dp
 val PosterShape = RoundedCornerShape(10.dp)
 
-/** A poster's width in rows: dx.bi settings → Poster size (and bigger again on a tablet) */
+/** A poster's width in rows: StreamFlix settings → Poster size (and bigger again on a tablet) */
 @Composable
 fun posterWidth(): Dp {
     val look by Posters.look.collectAsState()

@@ -148,7 +148,7 @@ struct SimklView: View {
             Button("Disconnect", role: .destructive) { disconnect() }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("dx.bi forgets this viewer's Simkl sign-in. Nothing changes on Simkl itself.")
+            Text("StreamFlix forgets this viewer's Simkl sign-in. Nothing changes on Simkl itself.")
         }
         // (the sheet closed: whether Simkl is connected now is the page's to say)
         .onChange(of: connecting) { _, open in
@@ -619,7 +619,7 @@ struct SimklNeeds: View {
 
 /**
  * Connecting Simkl: the viewer's own Simkl client ID when none is kept, then a code to type at
- * simkl.com/pin in the browser (the Simkl password never comes near dx.bi). The page does the signing
+ * simkl.com/pin in the browser (the Simkl password never comes near StreamFlix). The page does the signing
  * in (simklBrowse.connect) and is asked where it stands about once a second (simklBrowse.connecting).
  */
 struct SimklConnect: View {
@@ -704,7 +704,7 @@ struct SimklConnect: View {
                 Button("Use Another Client ID") { otherKey = true }
             }
         } footer: {
-            Text("You get a code to type at simkl.com/pin. Your Simkl password never comes near dx.bi.")
+            Text("You get a code to type at simkl.com/pin. Your Simkl password never comes near StreamFlix.")
         }
     }
 

@@ -107,7 +107,7 @@ struct AccountView: View {
                         Avatar(email: stremio.account?.email).scaleEffect(1.6).frame(width: 52, height: 52)
                         VStack(alignment: .leading) {
                             Text(stremio.account?.email ?? "Not signed in").font(.headline)
-                            Text(stremio.account?.signedIn == true ? "Stremio account" : "Using dx.bi without an account").font(.footnote).foregroundStyle(Dx.muted)
+                            Text(stremio.account?.signedIn == true ? "Stremio account" : "Using StreamFlix without an account").font(.footnote).foregroundStyle(Dx.muted)
                         }
                     }
                     .padding(.vertical, 6)
@@ -133,7 +133,7 @@ struct AccountView: View {
                         }
                     }
                     NavigationLink { CustomiseHomeView() } label: { Label("Customise Home", systemImage: "square.stack.3d.up.fill") }
-                    NavigationLink { DxbiSettingsView() } label: { Label("dx.bi Settings", systemImage: "slider.horizontal.3") }
+                    NavigationLink { DxbiSettingsView() } label: { Label("StreamFlix Settings", systemImage: "slider.horizontal.3") }
                     NavigationLink { PlaybackSettingsView() } label: { Label("Playback", systemImage: "play.rectangle.fill") }
                 }
                 // (only where reports have somewhere to go: StreamFlix is built with no report relay, and
@@ -146,7 +146,7 @@ struct AccountView: View {
                     Section {
                         Link(destination: newIssue) { Label("Report a Problem", systemImage: "exclamationmark.bubble.fill") }
                     } footer: {
-                        Text("Opens dx.bi's issues on GitHub, with this app's version filled in.")
+                        Text("Opens StreamFlix's issues on GitHub, with this app's version filled in.")
                     }
                 }
                 Section {
@@ -162,7 +162,7 @@ struct AccountView: View {
                         }
                     }
                 } footer: {
-                    Text("dx.bi \(Page.version) · Not affiliated with Stremio.")
+                    Text("StreamFlix \(Page.version) · Not affiliated with Stremio.")
                 }
             }
             .navigationTitle("Profile")
@@ -180,7 +180,7 @@ struct AccountView: View {
      */
     private var newIssue: URL? {
         let os = ProcessInfo.processInfo.operatingSystemVersion
-        let about = "dx.bi \(Page.version) (iPhone/iPad app) · iOS \(os.majorVersion).\(os.minorVersion).\(os.patchVersion) · \(Page.model)"
+        let about = "StreamFlix \(Page.version) (iPhone/iPad app) · iOS \(os.majorVersion).\(os.minorVersion).\(os.patchVersion) · \(Page.model)"
         let body = "**What went wrong**\n\n\n**What you were doing** (the title, the screen, the stream)\n\n\n---\n\(about)\n"
         var page = URLComponents(string: "https://github.com/\(Updates.repo)/issues/new")
         page?.queryItems = [URLQueryItem(name: "body", value: body)]
@@ -273,7 +273,7 @@ struct AddonsView: View {
 
 // MARK: - Settings
 
-/** dx.bi settings: the same list the TV shows */
+/** StreamFlix settings: the same list the TV shows */
 struct DxbiSettingsView: View {
     @Environment(Stremio.self) private var stremio
     @State private var settings: [Setting]?
@@ -298,7 +298,7 @@ struct DxbiSettingsView: View {
                 ProgressView()
             }
         }
-        .navigationTitle("dx.bi Settings")
+        .navigationTitle("StreamFlix Settings")
         .task { settings = await stremio.settings().filter { !Self.webOnly.contains($0.key) } }
     }
 
@@ -349,11 +349,11 @@ struct PlaybackSettingsView: View {
         List {
             Section {
                 Picker("Play videos in", selection: $stremio.otherApp) {
-                    Text("dx.bi").tag(String?.none)
+                    Text("StreamFlix").tag(String?.none)
                     ForEach(OtherApp.all) { app in Text(app.name + (app.installed ? "" : " (not installed)")).tag(String?.some(app.id)) }
                 }
             } footer: {
-                Text("dx.bi's player plays almost anything. Another app keeps no watch progress in Stremio.")
+                Text("StreamFlix's player plays almost anything. Another app keeps no watch progress in Stremio.")
             }
             Section("Languages") {
                 LanguagePicker(title: "Audio", value: settings.string("audioLanguage")) { stremio.updateSettings(["audioLanguage": $0]) }
@@ -369,7 +369,7 @@ struct PlaybackSettingsView: View {
             } header: {
                 Text("Streaming server")
             } footer: {
-                Text("Torrents need Stremio (or dx.bi) running on a computer: put its address here. Debrid streams play without one.")
+                Text("Torrents need Stremio (or StreamFlix) running on a computer: put its address here. Debrid streams play without one.")
             }
         }
         .navigationTitle("Playback")
@@ -416,7 +416,7 @@ struct CustomiseHomeView: View {
                 .onMove { from, to in keys.move(fromOffsets: from, toOffset: to); save() }
                 .tint(Dx.accent)
             } footer: {
-                Text("Drag to reorder. dx.bi saves this to your profile, so your other devices follow it.")
+                Text("Drag to reorder. StreamFlix saves this to your profile, so your other devices follow it.")
             }
         }
         .environment(\.editMode, .constant(.active))
